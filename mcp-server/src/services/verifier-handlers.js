@@ -351,6 +351,12 @@ function createHumanFallbackHandler() {
   };
 }
 
+export function submittedGithubPullRequest(evidence) {
+  const structured = structuredEvidence(evidence);
+  const prUrl = firstNonEmptyString(structured.prUrl, structured.pullRequestUrl, findGithubPullRequestUrl(normalizeEvidence(evidence)));
+  return { prUrl, parsedPr: parseGithubPullRequestUrl(prUrl) };
+}
+
 function createGithubPrHandler({ fetchImpl = globalThis.fetch, githubToken = process.env.GITHUB_TOKEN, githubApiBaseUrl = "https://api.github.com" } = {}) {
   return {
     id: "github_pr",
@@ -358,8 +364,7 @@ function createGithubPrHandler({ fetchImpl = globalThis.fetch, githubToken = pro
     async evaluate(job, evidence, verificationContext = {}) {
       const normalized = normalizeEvidence(evidence);
       const structured = structuredEvidence(evidence);
-      const prUrl = firstNonEmptyString(structured.prUrl, structured.pullRequestUrl, findGithubPullRequestUrl(normalized));
-      const parsedPr = parseGithubPullRequestUrl(prUrl);
+      const { prUrl, parsedPr } = submittedGithubPullRequest(evidence);
       const githubSource = githubSourceForJob(job);
       const expectedRepo = normalizeRepo(githubSource?.repo);
       const expectedIssueNumber = Number(githubSource?.issueNumber);

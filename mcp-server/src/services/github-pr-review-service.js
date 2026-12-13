@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { GITHUB_GONE_RUNS, githubReviewDisposition } from "../core/github-review-disposition.js";
+import { ConflictError } from "../core/errors.js";
+import { submittedGithubPullRequest } from "./verifier-handlers.js";
 import { boundGithubAuthor } from "./github-author-visibility.js";
 import { requireJobSnapshot } from "../core/job-snapshot.js";
 import { AUTO_DECIDABLE_MODES } from "./submitted-job-auto-verifier.js";
@@ -18,6 +20,12 @@ import {
   loadGithubPrSelfMergeConfig
 } from "../core/github-claim-guardrails.js";
 
+function currentMissingUpstream(observation, lastRun) {
+  const missing = observation?.missingUpstream;
+  return lastRun?.runId && missing?.runId === lastRun.runId && missing.runs >= GITHUB_GONE_RUNS
+    ? missing : undefined;
+}
+
 export class GithubPrReviewService {
   constructor({ stateStore, verifierService, githubToken = process.env.GITHUB_TOKEN,
     fetchImpl = globalThis.fetch,
@@ -31,13 +39,14 @@ export class GithubPrReviewService {
     this.selfMerge = selfMerge?.mode === "enforce" || selfMerge?.mode === "log"
       ? { mode: selfMerge.mode }
       : loadGithubPrSelfMergeConfig(process.env);
+    this.githubRead = (path) => fetchImpl(`https://api.github.com${path}`, {
+      headers: { authorization: `Bearer ${githubToken.trim()}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(5000), redirect: "error"
+    });
     this.probeAccess = async () => {
       try {
         // /user requires authentication, unlike an anonymous rate-limit read.
-        const response = await fetchImpl("https://api.github.com/user", {
-          headers: { authorization: `Bearer ${githubToken.trim()}`, accept: "application/vnd.github+json" },
-          signal: AbortSignal.timeout(5000), redirect: "error"
-        });
+        const response = await this.githubRead("/user");
         return response.status === 200 && Number.isSafeInteger((await response.json()).id);
       } catch {
         return false;
@@ -50,6 +59,38 @@ export class GithubPrReviewService {
     this.schedulerLoop = new GuardedSchedulerLoop({ host: this, name: "github-pr-review", intervalMs,
       runTimeoutMs: Math.max(intervalMs, 180_000), runOnce: (now) => this.runOnce(now),
       evaluateOutcome: (summary) => summaryErrorsOutcome(summary, "github_pr_review_errors"), logger });
+  }
+
+  async requireCurrentGone(sessionId) {
+    // Re-read the persisted head too. Another process may have polled
+    // since this instance loaded its history.
+    const observation = await this.stateStore.getMutationReceipt("github_pr_review_observation", sessionId);
+    const history = await this.stateStore.getMutationReceipt("github_pr_review_runs", "recent");
+    const latest = history?.runs?.[0];
+    if (!currentMissingUpstream(observation, latest) || (this.lastRun && this.lastRun.runId !== latest.runId)) {
+      throw new ConflictError("The latest GitHub poll does not confirm this session as gone.", "upstream_not_gone");
+    }
+  }
+
+  async confirmMissingPullRequest(session) {
+    await this.requireCurrentGone(session.sessionId);
+    const { parsedPr } = submittedGithubPullRequest(session.submission);
+    let status;
+    if (this.enabled && parsedPr) {
+      try {
+        const response = await this.githubRead(`/repos/${parsedPr.repo}/pulls/${parsedPr.pullNumber}`);
+        status = response.status;
+        await response.body?.cancel();
+      } catch {
+        throw new ConflictError("GitHub pull request read failed.", "upstream_unavailable");
+      }
+    }
+    if (status === 200) throw new ConflictError("The pull request is readable again.", "upstream_present");
+    if (![404, 410].includes(status) || !await this.probeAccess()) {
+      throw new ConflictError("Cannot confirm the pull request is missing.", "upstream_unavailable");
+    }
+    // The poll may have advanced while GitHub was responding.
+    await this.requireCurrentGone(session.sessionId);
   }
 
   async pending({ now = new Date(), upstream = true } = {}) {
@@ -105,8 +146,8 @@ export class GithubPrReviewService {
       return { ...item, observation, disposition: githubReviewDisposition(observation) };
     }));
     const upstreamGone = classified.flatMap(({ sessionId, observation }) => {
-      const missing = observation?.missingUpstream;
-      if (!missing || missing.runId !== this.lastRun?.runId || missing.runs < GITHUB_GONE_RUNS) return [];
+      const missing = currentMissingUpstream(observation, this.lastRun);
+      if (!missing) return [];
       const { endpoint, status, firstSeenAt, runs } = missing;
       return [{ sessionId, endpoint, status, firstSeenAt, runs }];
     });

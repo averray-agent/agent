@@ -13,7 +13,7 @@ import {
 } from "../core/verifier-contract.js";
 import { assertSessionCanReceiveVerification } from "../core/session-state-machine.js";
 import { normalizeSubmission } from "../core/submission.js";
-import { ConflictError, NotFoundError } from "../core/errors.js";
+import { ConflictError, NotFoundError, ValidationError } from "../core/errors.js";
 import { getJobSchema, validateAgainstSchema } from "../core/job-schema-registry.js";
 import { normalizeSubmitPayloadShape, validateSubmissionContract } from "../core/job-execution-service.js";
 import {
@@ -51,6 +51,18 @@ const ESCROW_JOB_STATE_LABELS = Object.freeze([
 export { POSTER_REVIEW_HANDLER };
 export const POSTER_REVIEW_HANDLER_VERSION = 1;
 
+function requireSubmittedGithub(session) {
+  if (!session) throw new ConflictError("Session not found.", "session_not_found");
+  if (session.status !== "submitted" || session.operatorOverturn) {
+    throw new ConflictError("Only submitted sessions are eligible.", "session_not_submitted");
+  }
+  const { job } = requireJobSnapshot(session);
+  if ((job.verifierConfig?.handler ?? job.verifierMode) !== "github_pr") {
+    throw new ConflictError("A GitHub PR session is required.", "not_github_pr");
+  }
+  return job;
+}
+
 export class VerifierService {
   constructor(
     platformService,
@@ -79,20 +91,53 @@ export class VerifierService {
     this.creditBookKeeper = creditBookKeeper;
   }
 
-  async verifySubmission({ sessionId, evidence = undefined, metadataURI = "ipfs://pending-badge", preview = false, expectOutcome = undefined }) {
+  async rejectUpstreamGone(payload, adminWallet) {
+    if (typeof payload?.sessionId !== "string" || !payload.sessionId.trim()
+      || typeof payload.reason !== "string" || !payload.reason.trim() || payload.reason.length > 500
+      || (payload.preview !== undefined && typeof payload.preview !== "boolean")
+      || Object.keys(payload).some((key) => !["sessionId", "reason", "preview"].includes(key))) {
+      throw new ValidationError("Supply sessionId, a non-empty reason of up to 500 characters and optional boolean preview.");
+    }
+    const sessionId = payload.sessionId.trim();
+    const session = await this.stateStore.getSession(sessionId);
+    const job = requireSubmittedGithub(session);
+    const verdict = { jobId: job.id, handler: "github_pr", handlerVersion: 1,
+      outcome: "rejected", reasonCode: "GITHUB_PR_UPSTREAM_GONE", detail: payload.reason.trim() };
+    if (session.receiptCommitment && session.receiptCommitment.preparedVerdict?.detail !== verdict.detail) {
+      throw new ConflictError("Retry with the original rejection reason.", "rejection_reason_mismatch");
+    }
+    await this.githubPrReview.confirmMissingPullRequest(session);
+    if (payload.preview === true) return { ...verdict, sessionId, preview: true };
+
+    // Only this server-side source can supply the decision. Bind the live
+    // check to the same submitted evidence under the normal settlement lock.
+    return this.verifySubmission({ sessionId, expectOutcome: "rejected" }, {
+      adminWallet,
+      evaluate: async (current) => {
+        requireSubmittedGithub(current);
+        if (current.jobId !== job.id || hashCanonicalContent(current.submission) !== hashCanonicalContent(session.submission)) {
+          throw new ConflictError("Submission changed during the live check.", "submission_changed");
+        }
+        await this.githubPrReview.requireCurrentGone(sessionId);
+        return verdict;
+      }
+    });
+  }
+
+  async verifySubmission({ sessionId, evidence = undefined, metadataURI = "ipfs://pending-badge", preview = false, expectOutcome = undefined }, decision = undefined) {
     if (preview) return this.previewSubmission({ sessionId, evidence });
     const key = `verifier-settlement:${sessionId}`;
     const owner = randomUUID();
     const locked = await this.stateStore.acquireClaimLock?.(key, owner, 300);
     if (locked === false) throw new ConflictError("This session already has a verifier run in progress.", "verification_in_progress");
     try {
-      return await this.executeSubmissionVerification({ sessionId, evidence, metadataURI, expectOutcome });
+      return await this.executeSubmissionVerification({ sessionId, evidence, metadataURI, expectOutcome }, decision);
     } finally {
       if (locked) await this.stateStore.releaseClaimLock?.(key, owner);
     }
   }
 
-  async executeSubmissionVerification({ sessionId, evidence, metadataURI, expectOutcome }) {
+  async executeSubmissionVerification({ sessionId, evidence, metadataURI, expectOutcome }, decision) {
     const guarded = expectOutcome !== undefined;
     const storedSession = await this.stateStore.getSession(sessionId);
     const definition = storedSession?.jobSnapshot?.definition;
@@ -125,7 +170,7 @@ export class VerifierService {
     const validatedVerificationInput = this.validateVerificationInput(job, verificationInput, {
       pinnedSchema: snapshot.outputSchema?.schema
     });
-    let verdict = await this.registry.evaluate(
+    let verdict = decision ? await decision.evaluate(session) : await this.registry.evaluate(
       await withPinnedRepositoryIdentity(job, this.stateStore),
       validatedVerificationInput,
       verificationClaimantContext(session)
@@ -303,6 +348,7 @@ export class VerifierService {
       payoutTx,
       previousProgression,
       preparedVerdict: settlementPreparation?.preparedVerdict,
+      adminWallet: decision?.adminWallet,
       receiptContext: settlementPreparation?.receiptContext
     });
   }
@@ -461,6 +507,7 @@ export class VerifierService {
     metadataURI,
     payoutTx,
     previousProgression = undefined,
+    adminWallet = undefined,
     preparedVerdict = undefined,
     receiptContext = undefined
   }) {
@@ -480,7 +527,7 @@ export class VerifierService {
     const settledSession = await this.platformService.ingestVerification(
       sessionId,
       persistedVerdict,
-      { payoutTx, previousProgression, receiptContext }
+      { payoutTx, previousProgression, receiptContext, adminWallet }
     );
     if (payoutTx && settledSession?.payoutTx?.txHash !== payoutTx.txHash) {
       throw new Error(

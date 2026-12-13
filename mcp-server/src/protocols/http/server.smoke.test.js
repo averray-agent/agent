@@ -3060,3 +3060,20 @@ test("http smoke: newcomer exhaustion is a private 409 and admin reports aggrega
     assert.doesNotMatch(JSON.stringify(pool), /0x[\da-f]{40}/i);
   });
 });
+
+test("http smoke: reject-upstream-gone requires admin even for preview", SMOKE_TEST_OPTIONS, async () => {
+  await runWithServer(async (base) => {
+    for (const [token, status] of [
+      [null, 401],
+      [issueToken(VERIFIER_WALLET, { roles: ["verifier"] }), 403],
+      [issueToken(ADMIN_WALLET, { roles: ["admin"] }), 409]
+    ]) {
+      const response = await fetch(base + "/admin/verifier/reject-upstream-gone", {
+        method: "POST", headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) },
+        body: JSON.stringify({ sessionId: "missing", reason: "No PR", preview: true })
+      });
+      assert.equal(response.status, status);
+      if (status === 409) assert.equal((await response.json()).error, "session_not_found");
+    }
+  });
+});
