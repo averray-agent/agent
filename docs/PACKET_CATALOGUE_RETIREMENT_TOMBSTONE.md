@@ -17,8 +17,8 @@ under "Acceptance" needs a test that goes RED when the guard is removed.
     16.
   - `2026-11-2` (run 49141431913): 15 ready, 1 blocked (no record).
   - `2026-11-3` (run 49141440484): 15 ready, 0 blocked.
-- The 17 blocked jobs hold **5.30 USDC**. 11 have a catalogue id recovered
-  from an old session; 6 are known only by their chain id.
+- The 17 blocked jobs hold **5.30 USDC**. 10 have a catalogue id recovered
+  from an old session; 7 are known only by their chain id.
 - `POST /admin/jobs/lifecycle` cannot retire them.
   `CatalogueMutations.updateLifecycle` (`catalogue-mutations.js` ~L90) only
   writes when the job is in the live catalogue or already has a stored
@@ -55,7 +55,7 @@ under "Acceptance" needs a test that goes RED when the guard is removed.
      archived (check `assertCanIngest` / `commitIngest`; reuse the existing
      tombstone handling if it already does this, and prove it with a test).
    - An ingest whose `keccak256(id)` equals a **chain-id** tombstone is
-     treated the same way. This closes the gap for the 6 ids we can only
+     treated the same way. This closes the gap for the 7 ids we can only
      name by chain id.
 4. **Audit.** Log one structured line per tombstone (job id, reason, admin
    wallet as already logged for lifecycle calls). No new public surface.
