@@ -713,3 +713,20 @@ test("metrics auth config defaults to fail-closed in production", () => {
     { metricsBearerToken: undefined, metricsAuthRequired: false }
   );
 });
+
+test("GET /health publishes only the missing upstream count even with prior closed evidence", async () => {
+  const store = new MemoryStateStore();
+  const sessionId = "private-session";
+  await store.upsertSession({ sessionId, wallet: "private-wallet", jobId: "private-job", status: "submitted",
+    submittedAt: "2026-09-01T00:00:00Z", jobSnapshot: buildJobSnapshot({ id: "private-job", verifierMode: "github_pr" }),
+    submission: { prUrl: "https://github.com/private-owner/private-repo/pull/10" } });
+  await store.upsertMutationReceipt("github_pr_review_observation", sessionId, { upstreamState: "closed", merged: false });
+  const review = new GithubPrReviewService({ stateStore: store, githubToken: "fixture", logger: {},
+    fetchImpl: async () => Response.json({ id: 1 }),
+    verifierService: { previewSubmission: () => ({ githubLookup: { status: "unavailable", reason: "github_api_404" } }) } });
+  for (let i = 0; i < 3; i++) await review.runOnce();
+  const { route, response } = makeHarness({ stateStore: store, service: { githubPrReview: review } });
+  await route({ request: { method: "GET" }, response, pathname: "/health" });
+  assert.equal(response.body.serviceHealth.components.githubUpstream.upstreamGoneCount, 1);
+  assert.doesNotMatch(JSON.stringify(response.body), /private-|github_pr_review_upstream_gone|github_pr_review_read_failures/u);
+});
