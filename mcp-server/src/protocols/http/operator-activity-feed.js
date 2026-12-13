@@ -184,6 +184,13 @@ export async function listAlerts({
   const alerts = [];
   const review = await service.githubPrReview?.getStatus?.();
   for (const warning of review?.warnings ?? []) {
+    if (warning.code === "github_pr_review_upstream_gone") {
+      alerts.push({ id: warning.code, code: warning.code, severity: "warning", tone: "warn",
+        title: "GitHub PRs missing upstream", ref: warning.sessionIds[0],
+        body: `${warning.count} submitted reviews require an operator decision.`,
+        ctaLabel: "Open runs ->", ctaHref: "/runs" });
+      continue;
+    }
     if (warning.code === "github_pr_review_read_failures") {
       alerts.push({ id: warning.code, code: warning.code, severity: "warning", tone: "warn",
         title: "GitHub PR review reads failing",

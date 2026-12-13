@@ -162,7 +162,9 @@ export function createOperationalRoutes({
         stateStoreHealth: storeHealth,
         authConfig,
         submittedJobAutoVerifierHealth,
-        githubUpstreamHealth: githubPrReviewStatus?.githubUpstream
+        githubUpstreamHealth: githubPrReviewStatus?.upstreamGone
+          ? { ...githubPrReviewStatus.githubUpstream, upstreamGoneCount: githubPrReviewStatus.upstreamGone.length }
+          : githubPrReviewStatus?.githubUpstream
           ?? { ok: false, lastSuccessAt: null, lastError: "github_not_configured" }
       });
       const capabilityHealth = resolveCapabilityHealth({
@@ -182,7 +184,7 @@ export function createOperationalRoutes({
         ...buildOnboardingInventoryWarnings(productHealth.onboarding),
         ...buildSubmittedJobAutoVerifierWarnings(submittedJobAutoVerifierHealth),
         ...buildLockedTierWarnings(lockedTierHealth),
-        ...(githubPrReviewStatus?.warnings ?? []),
+        ...(githubPrReviewStatus?.warnings ?? []).filter((warning) => warning.code !== "github_pr_review_upstream_gone"),
         ...(githubAuthors?.warnings ?? []),
         ...(service.receiptSignatureBackfill?.verify?.missing > 0 ? [{
           code: "verify_receipt_backfill_missing",
