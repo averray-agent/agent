@@ -4,6 +4,9 @@ import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { createLogger } from "../core/logger.js";
+import { GithubPrReviewService } from "./github-pr-review-service.js";
+import { listAuditEvents } from "../protocols/http/operator-activity-feed.js";
 import { VerifierService } from "./verifier-service.js";
 import { VerifierRegistry } from "./verifier-handlers.js";
 import { MemoryStateStore } from "../core/state-store.js";
@@ -2163,4 +2166,220 @@ test("ingestBrokeredDecision sends poster approval through canonical verificatio
   assert.deepEqual(result.progression, result.session.progression);
   assert.deepEqual(result.progression, nextProgression);
   assert.equal((await h.stateStore.getSession(submitted.sessionId)).status, "resolved");
+});
+
+const rejectionPath = "/admin/verifier/reject-upstream-gone";
+const adminWallet = "0x1111111111111111111111111111111111111111";
+const rejectionReason = "The submitted pull request is no longer available.";
+
+async function goneFixture(t, { status = "submitted", mode = "github_pr", runs = 3, runId = "current",
+  http = 404, access = 200, chain = 3 } = {}) {
+  const h = makeIdempotencyHarness(chain);
+  const { stateStore: store, blockchainGateway: gateway, platformService: platform } = h;
+  const job = { ...h.claimed.jobSnapshot.definition, outputSchemaRef: undefined,
+    source: { type: "github_issue", repo: "example/project", issueNumber: 42 },
+    verifierMode: mode, verifierConfig: { version: 1, handler: mode } };
+  const { sessionId } = h.claimed;
+  h.claimed.jobSnapshot = buildJobSnapshot(job);
+  await store.upsertSession({ ...transitionSession(h.claimed, "submitted"), status,
+    submission: normalizeSubmission({ prUrl: "https://github.com/example/project/pull/77", merged: true }) });
+  await store.upsertMutationReceipt("github_pr_review_observation", sessionId, {
+    upstreamState: "closed", merged: false,
+    missingUpstream: { runs, runId, endpoint: "/repos/example/project/pulls/77", status: 404 }
+  });
+  await store.upsertMutationReceipt("github_pr_review_runs", "recent", { runs: [{ runId: "current", counts: {} }] });
+  const log = t.mock.fn();
+  const ingestion = new VerificationIngestionService(store, undefined, undefined,
+    createLogger({ sink: (_level, record) => log(record) }));
+  platform.ingestVerification = ingestion.ingest.bind(ingestion);
+  platform.listRecentSessions = () => store.listRecentSessions(10);
+  gateway.openDispute = t.mock.fn();
+  delete h.payoutReceipt.settlement;
+  const service = new VerifierService(platform, store, gateway);
+  const reads = [];
+  const review = new GithubPrReviewService({ stateStore: store, verifierService: service, githubToken: "fixture", logger: {},
+    fetchImpl: async (url, options) => {
+      reads.push([url, options.headers.authorization]);
+      if (url.endsWith("/user")) return Response.json({ id: 100 }, { status: access });
+      if (http === "network") throw new Error("github_api_404");
+      return new Response(null, { status: http });
+    } });
+  service.githubPrReview = review;
+  const verify = t.mock.method(service, "verifySubmission");
+  const effects = [
+    ...["getJob", "isEnabled", "resolveSinglePayout", "recoverSinglePayoutReceipt"].map((key) => t.mock.method(gateway, key)),
+    gateway.openDispute, log,
+    ...["upsertSession", "upsertVerificationResult", "upsertMutationReceipt", "putRunReceiptDocument",
+      "putWorkReceiptDocument", "acquireClaimLock"].map((key) => t.mock.method(store, key))
+  ];
+  async function post(overrides = {}) {
+    const response = {};
+    const route = createVerifierRoutes({ verifierService: service,
+      authMiddleware: async (_request, _url, options) => {
+        assert.equal(options.requireRole, "admin");
+        return { wallet: adminWallet };
+      },
+      enforceLimit: async (bucket, wallet) => {
+        assert.equal(bucket, "verifier_run");
+        assert.equal(wallet, adminWallet);
+      }, rateLimitConfig: {},
+      readJsonBody: async () => ({ sessionId, reason: rejectionReason, ...overrides }),
+      respond: (res, code, body) => { assert.equal(code, 200); res.body = body; }
+    });
+    assert.ok(await route({ request: { method: "POST" }, response, pathname: rejectionPath,
+      url: new URL(rejectionPath, "http://localhost") }));
+    return response.body;
+  }
+  return { ...h, post, service, review, gateway, store, sessionId, reads, verify, log,
+    noEffects: () => assert.deepEqual(effects.map((fn) => fn.mock.callCount()), effects.map(() => 0)) };
+}
+
+test("reject-upstream-gone validates reason, session and closed request shape before reads", async (t) => {
+  const f = await goneFixture(t);
+  for (const payload of [{ reason: undefined }, { reason: "" }, { reason: "  " }, { reason: 1 },
+    { reason: "x".repeat(501) }, { sessionId: "" }, { preview: "true" }, { amount: 1 },
+    { adminWallet: "spoof" }, { outcome: "approved" }, { expectOutcome: "approved" }, { evidence: {} }]) {
+    await assert.rejects(f.post(payload), { statusCode: 400, code: "invalid_request" });
+  }
+  await assert.rejects(f.post({ sessionId: "missing" }), { statusCode: 409, code: "session_not_found" });
+  assert.deepEqual(f.reads, []);
+  f.noEffects();
+});
+
+test("reject-upstream-gone refuses ineligible sessions and unproven or stale observations", async (t) => {
+  for (const [config, code] of [
+    [{ status: "disputed" }, "session_not_submitted"], [{ status: "rejected" }, "session_not_submitted"],
+    [{ mode: "deterministic" }, "not_github_pr"], [{ runs: 2 }, "upstream_not_gone"],
+    [{ runId: "prior" }, "upstream_not_gone"]
+  ]) {
+    const f = await goneFixture(t, config);
+    for (const preview of [true, false]) await assert.rejects(f.post({ preview }), { statusCode: 409, code });
+    assert.deepEqual(f.reads, []);
+    f.noEffects();
+  }
+});
+
+test("reject-upstream-gone requires a fresh PR HTTP miss and same-call authenticated proof", async (t) => {
+  for (const [http, access] of [[200], [401], [403], [429], [500], [502], ["network"], [404, 401], [410, 403]]) {
+    const f = await goneFixture(t, { http, access });
+    f.review.githubUpstream = { ok: true, lastSuccessAt: new Date().toISOString() };
+    for (const preview of [true, false]) {
+      await assert.rejects(f.post({ preview }), { statusCode: 409, code: http === 200 ? "upstream_present" : "upstream_unavailable" });
+    }
+    assert.equal(f.reads.filter(([url]) => url.endsWith("/pulls/77")).length, 2);
+    f.noEffects();
+  }
+});
+
+test("reject-upstream-gone preview checks both endpoints with zero writes, locks or gateway calls", async (t) => {
+  const f = await goneFixture(t);
+  const result = await f.post({ preview: true, reason: "x".repeat(500) });
+  assert.equal(result.preview, true);
+  assert.equal(result.outcome, "rejected");
+  assert.equal(result.reasonCode, "GITHUB_PR_UPSTREAM_GONE");
+  assert.equal(result.detail, "x".repeat(500));
+  assert.deepEqual(f.reads, [["https://api.github.com/repos/example/project/pulls/77", "Bearer fixture"],
+    ["https://api.github.com/user", "Bearer fixture"]]);
+  assert.equal(f.verify.mock.callCount(), 0);
+  f.noEffects();
+});
+
+test("reject-upstream-gone rechecks the poll head after GitHub and the submission under lock", async (t) => {
+  const f = await goneFixture(t);
+  const advance = MemoryStateStore.prototype.upsertMutationReceipt;
+  f.review.probeAccess = async () => {
+    await advance.call(f.store, "github_pr_review_runs", "recent", { runs: [{ runId: "next" }] });
+    return true;
+  };
+  await assert.rejects(f.post({ preview: true }), { statusCode: 409, code: "upstream_not_gone" });
+  f.noEffects();
+  const g = await goneFixture(t);
+  g.review.probeAccess = async () => {
+    const session = await g.store.getSession(g.sessionId);
+    await g.store.upsertSession({ ...session, submission: normalizeSubmission({ prUrl: "https://github.com/example/project/pull/9" }) });
+    return true;
+  };
+  await assert.rejects(g.post(), { statusCode: 409, code: "submission_changed" });
+  assert.equal(g.gateway.getJob.mock.callCount(), 0);
+});
+
+test("reject-upstream-gone uses guarded rejection, real ingestion, receipts and one operator audit", async (t) => {
+  for (const http of [404, 410]) {
+    const f = await goneFixture(t, { http });
+    assert.equal((await f.review.getStatus()).upstreamGone.length, 1);
+    let result;
+    await assert.doesNotReject(async () => { result = await f.post(); }, `HTTP ${http} should permit rejection`);
+    assert.equal(f.verify.mock.callCount(), 1);
+    assert.deepEqual(f.verify.mock.calls[0].arguments[0], { sessionId: f.sessionId, expectOutcome: "rejected" });
+    assert.equal(result.outcome, "rejected");
+    assert.equal(result.session.status, "rejected");
+    assert.equal(f.gateway.resolveSinglePayout.mock.callCount(), 1);
+    assert.deepEqual(f.gateway.resolveSinglePayout.mock.calls[0].arguments.slice(0, 3),
+      [f.claimed.jobId, false, "GITHUB_PR_UPSTREAM_GONE"]);
+    assert.equal(f.gateway.openDispute.mock.callCount(), 0);
+    assert.equal(f.calls.recover, 0);
+    assert.ok(await f.store.getRunReceiptDocument(f.sessionId));
+    assert.ok(await f.store.getWorkReceiptDocumentBySession(f.sessionId));
+    assert.equal((await f.store.getVerificationResult(f.sessionId)).detail, rejectionReason);
+    assert.equal(f.log.mock.callCount(), 1);
+    const { event: action, adminWallet: actor, sessionId, jobId, reasonCode, reason, outcome } = f.log.mock.calls[0].arguments[0];
+    assert.deepEqual({ event: action, adminWallet: actor, sessionId, jobId, reasonCode, reason, outcome },
+      { event: "verification.reject_upstream_gone", adminWallet, sessionId: f.sessionId, jobId: f.claimed.jobId,
+        reasonCode: "GITHUB_PR_UPSTREAM_GONE", reason: rejectionReason, outcome: "rejected" });
+    const events = await listAuditEvents({ service: f.platformService, listPolicies: () => [] });
+    const event = events.find((entry) => entry.action === "verification.reject_upstream_gone");
+    assert.ok(event, "missing rejection in operator activity feed");
+    assert.equal(event.target, f.sessionId);
+    assert.match(event.summary, /GITHUB_PR_UPSTREAM_GONE/u);
+    await f.review.runOnce();
+    const status = await f.review.getStatus();
+    assert.deepEqual(status.upstreamGone, []);
+    assert.equal(status.overdueReview, 0);
+    assert.equal(status.githubPrCount, 0);
+    await assert.rejects(f.post(), { statusCode: 409, code: "session_not_submitted" });
+    assert.equal(f.calls.settle, 1);
+  }
+});
+
+test("reject-upstream-gone recovers the original receipt from Rejected without rebroadcast", async (t) => {
+  const f = await goneFixture(t, { chain: 4 });
+  const result = await f.post();
+  assert.equal(f.calls.settle, 0);
+  assert.equal(f.calls.recover, 1);
+  assert.equal(f.gateway.openDispute.mock.callCount(), 0);
+  assert.equal(f.gateway.recoverSinglePayoutReceipt.mock.calls[0].arguments[1].outcome, "rejected");
+  assert.equal(result.session.status, "rejected");
+  assert.equal(result.session.payoutTx.txHash, f.payoutReceipt.txHash);
+  assert.ok(await f.store.getRunReceiptDocument(f.sessionId));
+});
+
+test("reject-upstream-gone retries the committed reason and hash after a post-chain ingestion failure", async (t) => {
+  const f = await goneFixture(t);
+  t.mock.method(f.platformService, "ingestVerification", async () => { throw new Error("store offline"); }, { times: 1 });
+  await assert.rejects(f.post(), /store offline/u);
+  const commitment = f.gateway.resolveSinglePayout.mock.calls[0].arguments[4];
+  const submitted = await f.store.getSession(f.sessionId);
+  assert.equal(submitted.status, "submitted");
+  assert.equal(submitted.receiptCommitment.commitment, commitment);
+  assert.equal(f.log.mock.callCount(), 0);
+  f.gateway.getJob.mock.mockImplementation(async () => ({ state: 4, specHash: submitted.jobSnapshot.specHash }));
+  await assert.rejects(f.post({ reason: "Changed after settlement" }), { statusCode: 409, code: "rejection_reason_mismatch" });
+  const retry = await f.post();
+  assert.equal(f.calls.settle, 1);
+  assert.equal(f.calls.recover, 1);
+  assert.equal(f.gateway.recoverSinglePayoutReceipt.mock.calls[0].arguments[1].reasoningHash, commitment);
+  assert.equal(retry.session.status, "rejected");
+  assert.equal(retry.detail, rejectionReason);
+  assert.equal(f.log.mock.callCount(), 1);
+});
+
+test("reject-upstream-gone refuses absent history and a newer in-memory poll even if the persisted row matches", async (t) => {
+  const f = await goneFixture(t);
+  f.review.lastRun = { runId: "newer" };
+  await assert.rejects(f.post(), { statusCode: 409, code: "upstream_not_gone" });
+  f.review.lastRun = undefined;
+  await MemoryStateStore.prototype.upsertMutationReceipt.call(f.store, "github_pr_review_runs", "recent", { runs: [] });
+  await assert.rejects(f.post(), { statusCode: 409, code: "upstream_not_gone" });
+  assert.deepEqual(f.reads, []);
+  f.noEffects();
 });

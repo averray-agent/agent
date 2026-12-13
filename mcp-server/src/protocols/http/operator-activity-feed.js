@@ -70,14 +70,16 @@ export async function listAuditEvents({
       }));
     }
     if (session.verification || session.verificationSummary) {
+      const gone = (session.verification ?? session.verificationSummary).reasonCode === "GITHUB_PR_UPSTREAM_GONE";
       events.push(auditEvent({
         id: `audit-${session.sessionId}-verified`,
         at: session.verifiedAt ?? session.updatedAt,
         source: "operator",
         category: "verifier",
-        action: "verification.resolved",
-        actor: auditActor("verifier", compactWallet(defaultVerifierAddress), "blue"),
-        summary: `Verifier resolved ${session.jobId} as ${session.status}.`,
+        action: gone ? "verification.reject_upstream_gone" : "verification.resolved",
+        actor: gone ? auditActor("admin") : auditActor("verifier", compactWallet(defaultVerifierAddress), "blue"),
+        summary: gone ? `Admin rejected ${session.jobId} (GITHUB_PR_UPSTREAM_GONE).`
+          : `Verifier resolved ${session.jobId} as ${session.status}.`,
         target: session.sessionId,
         tone: session.status === "disputed" ? "warn" : "accent",
         link: { label: "Open receipt ->", href: "/receipts" },

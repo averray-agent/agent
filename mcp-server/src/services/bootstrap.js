@@ -773,6 +773,7 @@ export async function createPlatformRuntime() {
   platformService.setWorkerProgressionService(workerProgressionService);
   platformService.selfIdentityRegistry = selfIdentityRegistry;
   platformService.logger = logger;
+  platformService.verificationIngestionService.logger = logger;
   const catalogueHydration = await platformService.hydrateCatalogue();
   logger.info?.(catalogueHydration, "catalogue.mutations_hydrated");
   const catalogueLaneDiscipline = initStep("init-catalogue-lane-discipline", logger, () =>
