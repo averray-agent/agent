@@ -1,3 +1,4 @@
+import { toPublicHealthWarnings } from "../../core/public-health-warnings.js";
 import { timingSafeEqual } from "node:crypto";
 
 import { getMutationBackendStatus } from "../../core/mutation-backend.js";
@@ -212,7 +213,7 @@ export function createOperationalRoutes({
         ...productHealth,
         // Structured, codeable warnings derived from capability and
         // correctness health without changing API-process liveness.
-        warnings,
+        warnings: toPublicHealthWarnings(warnings),
         components: {
           stateStore: storeHealth,
           blockchain: chainHealth,
