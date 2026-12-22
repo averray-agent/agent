@@ -54,7 +54,7 @@ async function fixture({ n = 1, job = {}, timestamp = 4701, paused = false, dryR
   return { service, store, jobs, sends, simulations, receipts, logs };
 }
 
-test("disabled by default, only explicit false enables writes, both deployment templates simulate", async () => {
+test("disabled by default, only explicit false enables writes, both deployment templates send", async () => {
   assert.deepEqual(loadRejectedJobFinalizerConfig(), { enabled: false, dryRun: true, intervalMs: 3600000,
     maxJobsPerRun: 5, graceSeconds: 3600 });
   assert.equal(loadRejectedJobFinalizerConfig({ REJECTED_JOB_FINALIZER_DRY_RUN: "0" }).dryRun, true);
@@ -64,7 +64,7 @@ test("disabled by default, only explicit false enables writes, both deployment t
   { enabled: true, dryRun: false, intervalMs: 20000, maxJobsPerRun: 2, graceSeconds: 12 });
   for (const file of ["backend", "backend.mainnet"]) {
     const env = readFileSync(new URL("../../../deploy/" + file + ".env.template", import.meta.url), "utf8");
-    for (const line of ["ENABLED=true", "DRY_RUN=true", "INTERVAL_MS=3600000", "MAX_JOBS_PER_RUN=5", "GRACE_SECONDS=3600"]) {
+    for (const line of ["ENABLED=true", "DRY_RUN=false", "INTERVAL_MS=3600000", "MAX_JOBS_PER_RUN=5", "GRACE_SECONDS=3600"]) {
       assert.ok(env.split("\n").includes("REJECTED_JOB_FINALIZER_" + line));
     }
   }
