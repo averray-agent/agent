@@ -1,3 +1,4 @@
+import { GithubPrReviewService } from "./github-pr-review-service.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -147,3 +148,123 @@ test("preview evaluates the same handler from a rejected session snapshot withou
   assert.deepEqual(writes, []);
   assert.deepEqual(calls, []);
 });
+
+const earlier = { name: "CLA signed", app: { slug: "github-actions" }, status: "completed",
+  started_at: "2026-11-07T02:18:00Z", id: 99, conclusion: "failure", check_suite: { id: 1 } };
+const later = { ...earlier, started_at: "2026-11-11T03:06:00Z", id: 10,
+  conclusion: "success", check_suite: { id: 2 } };
+
+async function policyPreview(runs, { state = "closed", merged = true, partial, unknown, unreadable, failed, mismatch } = {}) {
+  const store = new MemoryStateStore();
+  const wallet = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const repo = { id: 42, full_name: "owner/repo", created_at: "2026-08-24T00:00:00Z" };
+  const prUrl = "https://github.com/owner/repo/pull/43";
+  const job = { id: "policy-pr", category: "coding", verifierMode: "github_pr",
+    lifecycle: { createdAt: "2026-10-06T00:00:00Z" },
+    source: { type: "github_issue", repo: repo.full_name, issueNumber: 42 },
+    verifierConfig: { handler: "github_pr", version: 1, minimumScore: 80,
+      requireClaimantBinding: true, acceptMergedAsApproved: true } };
+  const fetchImpl = async (url) => {
+    if (url.endsWith("/owner/repo")) return Response.json(repo);
+    if (url.endsWith("/status")) return Response.json({ statuses: [] });
+    if (url.endsWith("/check-runs")) return Response.json({ check_runs: runs });
+    if (url.endsWith("/reviews")) return Response.json([], { status: partial ? 503 : 200 });
+    if (url.endsWith("/issues/43")) return Response.json({});
+    assert.ok(url.endsWith("/pulls/43"), url);
+    return Response.json({ state, merged, title: "Fix #42", base: unknown ? {} : { repo },
+      body: unreadable ? undefined : "Closes #42. Averray claimant wallet: " + (mismatch ? "0x" + "b".repeat(40) : wallet),
+      html_url: prUrl, head: { sha: "policy-head" } }, { status: failed ? 503 : 200 });
+  };
+  const sessionId = "policy-session";
+  await store.upsertSession({ sessionId, jobId: job.id, wallet, status: "submitted",
+    jobSnapshot: buildJobSnapshot(job), submission: normalizeSubmission({
+      prUrl, summary: "Fix #42", tests: "Tests passed"
+    }) });
+  const registry = new VerifierRegistry({ githubToken: "fixture-token", fetchImpl });
+  const service = new VerifierService({}, store, undefined, registry);
+  return { verdict: await service.previewSubmission({ sessionId }), store, service, sessionId, fetchImpl };
+}
+
+test("the newest policy result wins across suites in either API order, breaking timestamp ties by numeric id", async () => {
+  for (const first of [earlier, { ...earlier, started_at: later.started_at, id: 9 }]) {
+    for (const newestFails of [false, true]) {
+      const pair = newestFails ? [{ ...first, conclusion: "success" }, { ...later, conclusion: "failure" }]
+        : [first, later];
+      for (const runs of [pair, [...pair].reverse()]) {
+        const { verdict } = await policyPreview(runs);
+        assert.deepEqual(verdict.policyGates, [{ name: later.name, conclusion: pair[1].conclusion }]);
+        assert.equal(verdict.outcome, newestFails ? "disputed" : "approved");
+        if (newestFails) assert.equal(verdict.reasonCode, "HUMAN_REVIEW_REQUIRED");
+      }
+    }
+  }
+});
+
+test("distinct or ambiguous policy runs preserve failures", async () => {
+  for (const runs of [
+    [earlier, { ...later, app: { slug: "another" } }],
+    [earlier, { ...later, name: "CLA Signed" }],
+    [earlier, { ...later, started_at: earlier.started_at, id: undefined }],
+    [earlier, { ...later, started_at: earlier.started_at, id: earlier.id }],
+    ...[{ app: {} }, { started_at: undefined }, { started_at: "invalid" }].flatMap((missing) =>
+      [[{ ...earlier, ...missing }, later], [earlier, { ...later, ...missing }]])
+  ]) {
+    const { verdict } = await policyPreview(runs);
+    assert.equal(verdict.policyGates.length, 2);
+    assert.equal(verdict.reasonCode, "HUMAN_REVIEW_REQUIRED");
+  }
+  for (const missing of [{ app: null }, { started_at: null }]) {
+    const { verdict } = await policyPreview([earlier, later, { ...later, ...missing }]);
+    assert.equal(verdict.policyGates.length, 3);
+    assert.equal(verdict.outcome, "disputed");
+  }
+});
+
+test("pending newest gate cannot pay and failing open gates require review", async () => {
+  for (const conclusion of [null, "success"]) {
+    const { verdict } = await policyPreview([earlier, { ...later, status: "in_progress", conclusion }]);
+    assert.deepEqual(verdict.policyGates, [{ name: later.name, conclusion: null }]);
+    assert.equal(verdict.reasonCode, "HUMAN_REVIEW_REQUIRED");
+  }
+  const { verdict } = await policyPreview([earlier], { state: "open", merged: false });
+  assert.equal(verdict.reasonCode, "HUMAN_REVIEW_REQUIRED");
+});
+
+test("ordinary CI retains a superseded failure", () => {
+  const check_runs = [earlier, later].map((run) => ({ ...run, name: "test" }));
+  assert.equal(summarizeGithubChecks({}, { check_runs }).ciStatus, "failing");
+});
+
+const dco = { ...earlier, name: "DCO", conclusion: "action_required" };
+
+test("closed unmerged DCO failure rejects in preview and the poller only observes", async (t) => {
+  const { verdict, store, service, sessionId, fetchImpl } = await policyPreview([dco], { merged: false });
+  assert.equal(verdict.outcome, "rejected");
+  assert.ok(verdict.blockers.includes("pull request was closed without merge"));
+  assert.deepEqual(verdict.policyGates, [{ name: "DCO", conclusion: "action_required" }]);
+  const send = t.mock.method(service, "verifySubmission", () => assert.fail("unexpected settlement"));
+  const poller = new GithubPrReviewService({ stateStore: store, verifierService: service,
+    githubToken: "fixture-token", fetchImpl });
+  const result = await poller.runOnce();
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.observed, [sessionId]);
+  assert.equal(send.mock.callCount(), 0);
+  assert.equal((await store.getSession(sessionId)).status, "submitted");
+});
+
+test("an incomplete DCO read still escalates alongside a definite claimant mismatch", async () => {
+  const { verdict } = await policyPreview([dco], { merged: false, partial: true, mismatch: true });
+  assert.equal(verdict.githubLookup.claimantBinding.status, "mismatched");
+  assert.equal(verdict.reasonCode, "HUMAN_REVIEW_REQUIRED");
+});
+
+for (const flag of ["partial", "unknown", "unreadable", "failed"]) {
+  test("closed unmerged DCO cannot bypass review with " + flag + " evidence", async () => {
+    const { verdict } = await policyPreview([dco], { merged: false, [flag]: true });
+    assert.equal(verdict.reasonCode, "HUMAN_REVIEW_REQUIRED");
+    assert.match(verdict.detail, new RegExp({
+      partial: "github_lookup_partial", unknown: "pr_base_repo_id_unavailable",
+      unreadable: "github_pr_body_claimant_binding", failed: "github_api_503"
+    }[flag]));
+  });
+}

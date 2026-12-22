@@ -483,7 +483,8 @@ function createGithubPrHandler({ fetchImpl = globalThis.fetch, githubToken = pro
       if (githubVerified && githubLookup.ciStatus === "failing" && !mergedAccepted) {
         blockers.push("live GitHub checks must pass");
       }
-      if (githubVerified && githubLookup.state === "closed" && !githubLookup.merged) {
+      const closedUnmerged = githubVerified && githubLookup.state === "closed" && githubLookup.merged === false;
+      if (closedUnmerged) {
         blockers.push("pull request was closed without merge");
       }
       if (disclosureRequired && disclosureFooterObservable && !disclosureFooterPresent) {
@@ -502,8 +503,10 @@ function createGithubPrHandler({ fetchImpl = globalThis.fetch, githubToken = pro
       const githubEvidenceUnavailable = githubLookup.status !== "verified";
       const githubEvidencePartial = !["open", "closed"].includes(githubLookup.state)
         || Object.values(githubLookup.partial ?? {}).includes("unavailable");
+      // Only a complete read can retire the gate escalation. An unresolved
+      // gate on a potentially payable PR must never authorize settlement.
       const failingPolicyGates = (githubLookup.policyGates ?? []).filter((gate) =>
-        gate.conclusion && !["success", "neutral", "skipped"].includes(gate.conclusion));
+        !["success", "neutral", "skipped"].includes(gate.conclusion));
       const claimantBindingUnverified = claimantBindingRequired
         && (!claimantBindingObservable || claimantBinding?.status === "claimant_context_missing");
       const scoreAmbiguous = score < minimumScore && blockers.length === 0;
@@ -512,13 +515,13 @@ function createGithubPrHandler({ fetchImpl = globalThis.fetch, githubToken = pro
         && ["missing", "mismatched"].includes(claimantBinding?.status);
       const definiteInputFailure = !checks.prUrlValid || repoMatches === false || definiteClaimantFailure;
 
-      // Failing policy gates intentionally escalate to human review even over
-      // a definite input failure; the human still sees the submission blockers.
-      // Otherwise, a malformed or cross-repository submission is directly
+      const hasPolicyBlocker = failingPolicyGates.length > 0;
+      const policyRequiresReview = hasPolicyBlocker && !closedUnmerged;
+      // A malformed or cross-repository submission is directly
       // observable and remains a rejection. Inability to re-derive the PR
       // against live GitHub is different: it must enter human review, never
       // reuse submitted claims as sufficient evidence for an automatic payout.
-      if (failingPolicyGates.length > 0 || repoMatches === null || (!definiteInputFailure && (
+      if (policyRequiresReview || repoMatches === null || ((!definiteInputFailure || hasPolicyBlocker) && (
         githubEvidenceUnavailable
         || githubEvidencePartial
         || claimantBindingUnverified
@@ -542,7 +545,7 @@ function createGithubPrHandler({ fetchImpl = globalThis.fetch, githubToken = pro
             sourceRepoRenamed,
             sourceRepoIdentity
           }),
-          reason: failingPolicyGates.length > 0
+          reason: policyRequiresReview
             ? "github_policy_gate_requires_review: " + failingPolicyGates.map((gate) => gate.name).join(", ")
             : repoMatches === null
             ? repoMatchFallbackReason
@@ -818,16 +821,51 @@ async function fetchGithubJson(fetchImpl, url, options) {
   return response.json();
 }
 
+function latestPolicyGates(runs) {
+  const groups = new Map();
+  const ambiguousNames = new Set();
+  for (const run of runs) {
+    const slug = run.app?.slug;
+    if (typeof slug !== "string" || !slug.trim()) {
+      // An unidentified app could belong to any group with this name.
+      ambiguousNames.add(run.name);
+      continue;
+    }
+    const key = JSON.stringify([run.name, slug]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(run);
+  }
+
+  const superseded = new Set();
+  for (const group of groups.values()) {
+    if (group.length < 2 || ambiguousNames.has(group[0].name)) continue;
+    const times = group.map(({ started_at }) =>
+      typeof started_at === "string" ? Date.parse(started_at) : NaN);
+    if (!times.every(Number.isFinite)) continue;
+    const latest = Math.max(...times);
+    const tied = group.filter((_, index) => times[index] === latest);
+    if (tied.length > 1 && !tied.every(({ id }) => Number.isSafeInteger(id))) continue;
+    const newest = tied.reduce((a, b) => a.id > b.id ? a : b);
+    if (tied.filter(({ id }) => id === newest.id).length > 1) continue;
+    for (const run of group) {
+      if (run !== newest) superseded.add(run);
+    }
+  }
+  return runs.filter((run) => !superseded.has(run)).map(({ name, status, conclusion }) => ({
+    name, conclusion: status === "completed" ? conclusion ?? null : null
+  }));
+}
+
 export function summarizeGithubChecks(combinedStatus, checkRuns) {
   const runs = Array.isArray(checkRuns?.check_runs) ? checkRuns.check_runs : [];
   const terminalOk = new Set(["success", "neutral", "skipped"]);
   const ciExclusions = [];
-  const policyGates = [];
+  const policyRuns = [];
   const decisions = [];
   let pendingMaintainerApproval = false;
   for (const run of runs) {
     if (/\b(cla|dco|license)\b/iu.test(run.name ?? "")) {
-      policyGates.push({ name: run.name, conclusion: run.conclusion ?? null });
+      policyRuns.push(run);
     } else if (run.conclusion === "action_required") {
       pendingMaintainerApproval = true;
       ciExclusions.push({ context: run.name, description: run.output?.summary ?? "", reason: "pending_maintainer_approval" });
@@ -858,7 +896,7 @@ export function summarizeGithubChecks(combinedStatus, checkRuns) {
     : pendingMaintainerApproval ? "unknown"
       : decisions.includes("pending") ? "pending"
         : decisions.length > 0 ? "passing" : "unknown";
-  return { checksPassing: ciStatus === "passing", ciStatus, ciExclusions, policyGates, pendingMaintainerApproval };
+  return { checksPassing: ciStatus === "passing", ciStatus, ciExclusions, policyGates: latestPolicyGates(policyRuns), pendingMaintainerApproval };
 }
 
 function summarizeGithubReviews(reviews) {
