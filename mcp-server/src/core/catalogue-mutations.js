@@ -100,6 +100,15 @@ export class CatalogueMutations {
       const id = this.catalogue.normalizeId(jobId);
       const previous = this.records.get(id);
       const job = this.catalogue.jobs.find((entry) => entry.id === id);
+      // A hash-only retirement must never certify a known listing for cleanup.
+      if (patch?.tombstone === true && /^0x[0-9a-f]{64}$/.test(id)) {
+        const catalogueId = this.catalogue.jobs.find(entry => chainId(entry.id) === id)?.id
+          ?? [...this.records.values()].find(record => record.definition && chainId(record.jobId) === id)?.jobId;
+        if (catalogueId) {
+          throw new ConflictError(`Archive catalogue job ${catalogueId} by its catalogue id.`,
+            "catalogue_job_known", { jobId: catalogueId });
+        }
+      }
       if (!job && patch?.tombstone === true && !previous?.definition) {
         if (patch.action !== "archive" || (patch.status !== undefined && patch.status !== "archived")) {
           this.catalogue.requireJob(id);
