@@ -1151,6 +1151,7 @@ export class PlatformService {
       jobStaleSweeper,
       submittedJobAutoVerifier,
       scheduler,
+      rejectedJobFinalizer: this.rejectedJobFinalizer?.getStatus(),
       githubPrReview: await this.githubPrReview?.getStatus?.(),
       githubAuthors: await this.getGithubAuthors(),
       hostDiagnostics,

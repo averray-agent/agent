@@ -27,6 +27,7 @@ import { migrateLegacyBankXcmGenerationState } from "./bank-xcm-watch-migration.
 import { AccountOverlayStore } from "../core/account-overlay-store.js";
 import { PolicyService } from "../core/policy-service.js";
 import { BUILTIN_POLICIES } from "../core/builtin-policies.js";
+import { RejectedJobFinalizer, loadRejectedJobFinalizerConfig } from "./rejected-job-finalizer.js";
 import { BlockchainGateway } from "../blockchain/gateway.js";
 import { VerifierService } from "./verifier-service.js";
 import { createVerificationShelf } from "./verification-shelf.js";
@@ -1175,6 +1176,9 @@ export async function createPlatformRuntime() {
       logger
     })
   );
+  const rejectedJobFinalizer = initStep("init-rejected-job-finalizer", logger, () =>
+    new RejectedJobFinalizer(gateway, stateStore, { ...loadRejectedJobFinalizerConfig(process.env), logger })
+  );
   const jobStaleSweeper = initStep("init-job-stale-sweeper", logger, () =>
     new JobStaleSweeperService(platformService, stateStore, eventBus, {
       ...loadJobStaleSweeperConfig(process.env),
@@ -1227,6 +1231,7 @@ export async function createPlatformRuntime() {
   platformService.xcmObservationRelay = xcmObservationRelay;
   platformService.upstreamStatusPoller = upstreamStatusPoller;
   platformService.bootstrapSelfReportScheduler = bootstrapSelfReportScheduler;
+  platformService.rejectedJobFinalizer = rejectedJobFinalizer;
   platformService.jobStaleSweeper = jobStaleSweeper;
   platformService.submittedJobAutoVerifier = submittedJobAutoVerifier;
   platformService.externalPosterReviewEscalator = externalPosterReviewEscalator;
@@ -1258,6 +1263,7 @@ export async function createPlatformRuntime() {
   xcmObservationRelay.start();
   upstreamStatusPoller.start();
   bootstrapSelfReportScheduler.start();
+  rejectedJobFinalizer.start();
   jobStaleSweeper.start();
   submittedJobAutoVerifier.start();
   githubPrReview.start();
@@ -1342,6 +1348,7 @@ export async function createPlatformRuntime() {
     substrateMappingGate,
     xcmObservationRelay,
     upstreamStatusPoller,
+    rejectedJobFinalizer,
     jobStaleSweeper,
     submittedJobAutoVerifier,
     githubPrReview,
