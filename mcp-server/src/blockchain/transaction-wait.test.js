@@ -18,10 +18,10 @@ function runner(host, read = async () => null) {
   });
 }
 
-test("all 34 gateway receipt waits use the bounded helper; no bare wait remains", () => {
+test("all 35 gateway receipt waits use the bounded helper; no bare wait remains", () => {
   const source = readFileSync(new URL("./gateway.js", import.meta.url), "utf8");
   assert.doesNotMatch(source, /\.wait\s*\(/u);
-  assert.equal([...source.matchAll(/await this\.waitForTransaction\(/gu)].length, 34);
+  assert.equal([...source.matchAll(/await this\.waitForTransaction\(/gu)].length, 35);
 });
 
 test("every gateway wait stage emits structured immediate receipt, block and completion timing", async () => {
