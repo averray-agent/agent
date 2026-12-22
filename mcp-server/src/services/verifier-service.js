@@ -1,3 +1,4 @@
+import { AVERRAY_CLAIMANT_LABELS } from "../core/maintainer-surface-policy.js";
 import { randomUUID } from "node:crypto";
 import { POSTER_REVIEW_HANDLER } from "../core/receipt-verifier-handlers.js";
 import { hasVerifiedGithubMerge } from "../core/github-merge-policy.js";
@@ -794,7 +795,15 @@ export class VerifierService {
     // of an indistinguishable not_found. Any other state falls through to
     // not_found (the route maps a null return to { status: "not_found" }).
     if (session && (session.status === "submitted" || session.status === "disputed")) {
+      const observation = await this.stateStore.getMutationReceipt?.("github_pr_review_observation", sessionId);
+      const code = observation?.workerAction;
+      const actionable = code === "claimant_line_missing" || code === "claimant_line_mismatched";
       return {
+        ...(actionable ? { workerAction: {
+          code,
+          message: "Edit the pull request description to include one labelled line with the claimant wallet or claim session. The next review run will re-read it.",
+          acceptedLabels: AVERRAY_CLAIMANT_LABELS
+        } } : {}),
         status: "verifying",
         sessionId,
         sessionStatus: session.status,
