@@ -10,10 +10,12 @@ land, what id do I quote" from the workflow YAML.
 
 For monitor and Hermes consumers, HTTP 200 with `status: "degraded"` and
 `serviceHealth.ok: true` means a serving API with warnings, not an outage.
-An overdue GitHub review sets that status and supplies an exact `count` with
-at most 50 sampled `sessionIds`. `settlement.overdueReview` counts past-SLA
-closed-unmerged submissions awaiting rejection and merged approvals not yet
-settled. `settlement.waitingForMerge` counts open upstream PRs; it is
+Public health reports overdue GitHub reviews with the warning code
+`github_pr_review_overdue` and an exact `count`. For sampled session ids, see
+`/admin/status` under `githubPrReview.warnings` and
+`githubPrReview.selfMergeHoldSessionIds`, or the operator activity feed alert
+`ref`. `settlement.overdueReview` counts past-SLA closed-unmerged submissions
+and merged submissions awaiting operator review or settlement. `settlement.waitingForMerge` counts open upstream PRs; it is
 informational and never degrades health. Missing upstream evidence is not
 guessed to be a closed PR. Do not turn review backlog into a process-down
 alert or rollback. HTTP 503 also carries `status: "degraded"`: consumers must
