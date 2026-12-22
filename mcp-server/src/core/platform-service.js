@@ -697,8 +697,9 @@ export class PlatformService {
     };
   }
 
-  updateJobLifecycle(jobId, patch = {}) {
-    return this.catalogueMutations.updateLifecycle(jobId, patch);
+  updateJobLifecycle(jobId, patch = {}, adminWallet) {
+    return this.catalogueMutations.updateLifecycle(jobId, patch, fields =>
+      this.logger?.info({ ...fields, adminWallet }, "catalogue.retirement_tombstone"));
   }
 
   getJobLifecycleSummary() {
