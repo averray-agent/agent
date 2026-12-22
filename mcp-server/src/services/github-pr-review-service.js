@@ -108,12 +108,18 @@ export class GithubPrReviewService {
         try { ({ job } = requireJobSnapshot(session)); } catch (error) { integrityError = error.code ?? error.message; }
         const mode = job?.verifierConfig?.handler ?? job?.verifierMode ?? null;
         if (AUTO_DECIDABLE_MODES.includes(mode)) continue;
-        let githubLookup, previewOutcome, previewError = false;
+        let githubLookup, previewOutcome, previewReasonCode = null, workerAction = null, previewError = false;
         if (upstream && mode === "github_pr") {
           try {
             const preview = await this.verifierService.previewSubmission({ sessionId: session.sessionId });
             githubLookup = pollLookup(preview);
             previewOutcome = preview.outcome;
+            previewReasonCode = preview.reasonCode ?? null;
+            if (completeGithubRead(githubLookup) && githubLookup.prBodyReadable === true
+              && preview.evidence?.claimantBindingRequired === true) {
+              const status = githubLookup.claimantBinding?.status;
+              if (status === "missing" || status === "mismatched") workerAction = "claimant_line_" + status;
+            }
           }
           catch (error) {
             previewError = true;
@@ -127,7 +133,7 @@ export class GithubPrReviewService {
           wallet: session.wallet, reward: { amount: job?.rewardAmount ?? null, asset: job?.rewardAsset ?? null },
           verifierMode: mode, submittedAt, ageMs, ageHours: ageMs === null ? null : ageMs / 3_600_000,
           prUrl: githubLookup?.htmlUrl ?? submission?.prUrl ?? null,
-          upstream: githubLookup ?? { status: "not_checked" }, previewOutcome, previewError,
+          upstream: githubLookup ?? { status: "not_checked" }, previewOutcome, previewReasonCode, workerAction, previewError,
           ...(integrityError ? { integrityError } : {}) });
       }
       if (page.length < 100) break;
@@ -250,6 +256,11 @@ export class GithubPrReviewService {
     for (const item of githubItems) {
       try {
         const upstream = item.upstream;
+        if (!completeGithubRead(upstream)) {
+          const prior = await this.stateStore.getMutationReceipt("github_pr_review_observation", item.sessionId);
+          if (prior?.workerAction) await this.stateStore.upsertMutationReceipt("github_pr_review_observation",
+            item.sessionId, { ...prior, workerAction: null });
+        }
         if (gone.has(item.sessionId)) {
           summary.skipped.push({ sessionId: item.sessionId, reason: "upstream_gone" });
           continue;
@@ -284,8 +295,11 @@ export class GithubPrReviewService {
           previousObservedAt: previous?.previousObservedAt ?? previous?.observedAt ?? null };
         // Dedupe observations, not admission to settlement: a first observation
         // (or an old receipt written before this fix) may already be approved.
-        if (previous?.fingerprint !== fingerprint || previous?.previewOutcome !== item.previewOutcome || previous?.merged !== (upstream.merged === true) || previous?.upstreamState !== upstream.state) {
+        if (previous?.fingerprint !== fingerprint || previous?.previewOutcome !== item.previewOutcome
+          || previous?.workerAction !== item.workerAction || previous?.previewReasonCode !== item.previewReasonCode
+          || previous?.merged !== (upstream.merged === true) || previous?.upstreamState !== upstream.state) {
           observation = { ...previous, fingerprint, previewOutcome: item.previewOutcome,
+            workerAction: item.workerAction, previewReasonCode: item.previewReasonCode,
             merged: upstream.merged === true, upstreamState: upstream.state, observedAt: now.toISOString(),
             previousFingerprint: previous?.fingerprint ?? null, previousObservedAt: previous?.observedAt ?? null };
           await this.stateStore.upsertMutationReceipt("github_pr_review_observation", item.sessionId, observation);

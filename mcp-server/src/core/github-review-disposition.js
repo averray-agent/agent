@@ -9,6 +9,6 @@ export function githubReviewDisposition(observation) {
   if (observation?.missingUpstream?.runs >= GITHUB_GONE_RUNS) return "upstream_gone";
   if (observation?.upstreamState === "open" && observation?.merged !== true) return "waiting_for_merge";
   if ((observation?.upstreamState === "closed" && observation?.merged === false)
-    || (observation?.merged === true && observation?.previewOutcome === "approved")) return "operator_review";
+    || observation?.merged === true) return "operator_review";
   return "awaiting_evidence";
 }

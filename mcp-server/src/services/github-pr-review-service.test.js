@@ -1,3 +1,4 @@
+import { AVERRAY_CLAIMANT_LABELS } from "../core/maintainer-surface-policy.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { GithubPrReviewService } from "./github-pr-review-service.js";
@@ -150,11 +151,11 @@ test("upstream-unavailable fallback never emits arbitrary upstream reason and er
   const failed = await review.runOnce();
   assert.deepEqual(failed.errors, [{ sessionId: "pr", code: "github_pr_review_failed", message: "x".repeat(256) }]);
 });
-async function add(store, id, mode = "github_pr", status = "submitted") {
+async function add(store, id, mode = "github_pr", status = "submitted", requireClaimantBinding = false) {
   const job = { id, title: id, rewardAmount: 1, rewardAsset: "USDC", verifierMode: mode,
     lifecycle: { createdAt: "2026-09-01T00:00:00Z" },
     source: { type: "github_issue", repo: "owner/repo", issueNumber: 1 },
-    verifierConfig: { handler: mode, version: 1, minimumScore: 80 } };
+    verifierConfig: { handler: mode, version: 1, requireClaimantBinding, minimumScore: 80 } };
   return store.upsertSession({ sessionId: id, jobId: id, status, wallet, submittedAt,
     jobSnapshot: buildJobSnapshot(job), submission: normalizeSubmission({ prUrl: "https://github.com/owner/repo/pull/2",
       summary: "Fix issue #1", tests: "Local test passed" }) });
@@ -217,9 +218,9 @@ test("pending is exactly all submitted non-auto sessions, including sessions old
   assert.equal(overdue.oldestAgeMs, 48 * 3_600_000 + 60_000);
 });
 
-async function liveFixture(intercept) {
+async function liveFixture(intercept, required = false) {
   const store = new MemoryStateStore();
-  await add(store, "pr");
+  await add(store, "pr", "github_pr", "submitted", required);
   const upstream = { merged: false, conclusion: "success", sha: "first" };
   const registry = new VerifierRegistry({ githubToken: "test-token", fetchImpl: async (url) => {
     const response = intercept?.(url);
@@ -230,7 +231,7 @@ async function liveFixture(intercept) {
     return Response.json({ html_url: "https://github.com/owner/repo/pull/2", state: upstream.merged ? "closed" : "open", merged: upstream.merged,
       user: { login: "VerifiedAuthor" },
       base: { repo: { id: 42, full_name: "owner/repo", created_at: "2026-08-24T00:00:00Z" } },
-      head: { sha: upstream.sha }, title: "Fix #1", body: `Closes #1. Averray claimant wallet: ${wallet}` });
+      head: { sha: upstream.sha }, title: "Fix #1", body: "body" in upstream ? upstream.body : `Closes #1. Averray claimant wallet: ${wallet}` });
   } });
   const writes = [];
   const platform = { resumeSession: (id) => store.getSession(id), ingestVerification: async (id, verdict) => {
@@ -1044,4 +1045,67 @@ test("a complete, unchanged read resets missing evidence and preserves existing 
   githubLookup = { status: "unavailable", reason: "github_api_410" };
   await review.runOnce();
   assert.equal((await read()).missingUpstream.runs, 1);
+});
+
+test("merged previews require review with hold and gone precedence", () => {
+  for (const previewOutcome of ["approved", "rejected", "disputed"]) {
+    const merged = { merged: true, previewOutcome };
+    assert.equal(githubReviewDisposition(merged), "operator_review");
+    const gone = { ...merged, missingUpstream: { runs: 3 } };
+    assert.equal(githubReviewDisposition(gone), "upstream_gone");
+    assert.equal(githubReviewDisposition({ ...gone, holdReason: "github_pr_self_merge_review" }), "human_review");
+  }
+  assert.equal(githubReviewDisposition(), "awaiting_evidence");
+  assert.equal(githubReviewDisposition({ upstreamState: "open", merged: false }), "waiting_for_merge");
+  assert.equal(githubReviewDisposition({ upstreamState: "closed", merged: false }), "operator_review");
+});
+
+test("merged claimant failures age once, refresh on body alone and settle only after correction", async t => {
+  const f = await liveFixture(undefined, true);
+  const settle = t.mock.method(f.verifier, "verifySubmission");
+  const read = () => f.store.getMutationReceipt("github_pr_review_observation", "pr");
+  Object.assign(f.upstream, { merged: true, body: "Closes #1. private-upstream" });
+  await f.review.runOnce();
+  const first = await read();
+  assert.equal(first.previewOutcome, "rejected");
+  assert.equal(first.previewReasonCode, "GITHUB_PR_EVIDENCE_INCOMPLETE");
+  assert.equal(first.workerAction, "claimant_line_missing");
+  const result = await f.verifier.getResult("pr");
+  assert.equal(result.status, "verifying");
+  assert.deepEqual(result.workerAction, { code: first.workerAction, acceptedLabels: AVERRAY_CLAIMANT_LABELS,
+    message: "Edit the pull request description to include one labelled line with the claimant wallet or claim session. The next review run will re-read it." });
+  for (const hours of [47, 49]) {
+    const now = new Date(Date.parse(submittedAt) + hours * 3600000);
+    const health = await createProductHealthSnapshotProvider({ stateStore: f.store, now: () => now, getRewardBankHealth: async () => ({}) })();
+    assert.equal(health.settlement.overdueReview, Number(hours > 48));
+    assert.equal((await f.review.getStatus(now)).overdueReview, Number(hours > 48));
+  }
+  await f.store.upsertMutationReceipt("github_pr_review_observation", "pr", { ...first, previewReasonCode: "OLD" });
+  await f.review.runOnce();
+  assert.equal((await read()).previewReasonCode, first.previewReasonCode);
+  f.upstream.body = "Closes #1. Averray claimant wallet: 0x" + "b".repeat(40);
+  await f.review.runOnce();
+  assert.equal((await read()).workerAction, "claimant_line_mismatched");
+  assert.equal((await f.verifier.getResult("pr")).workerAction.code, "claimant_line_mismatched");
+  assert.equal(settle.mock.callCount(), 0);
+  delete f.upstream.body;
+  await f.review.runOnce();
+  assert.equal((await read()).fingerprint, first.fingerprint);
+  assert.equal((await read()).workerAction, null);
+  assert.equal((await read()).previewOutcome, "approved");
+  await f.review.runOnce();
+  assert.equal(settle.mock.callCount(), 1);
+});
+
+test("no claimant instruction for optional binding, unreadable body or unavailable read after a missing line", async () => {
+  for (const required of [false, true]) {
+    let offline = false;
+    const f = await liveFixture(() => offline && new Response(null, { status: 503 }), required);
+    for (const body of ["Closes #1.", undefined, "Closes #1.", "offline"]) {
+      f.upstream.body = body;
+      offline = body === "offline";
+      await f.review.runOnce();
+      assert.equal("workerAction" in await f.verifier.getResult("pr"), required && Boolean(body) && !offline);
+    }
+  }
 });

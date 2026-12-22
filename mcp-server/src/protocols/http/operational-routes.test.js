@@ -187,7 +187,7 @@ test("GET /health never signs or calls KMS and unused signers are not failures",
 
 test("GET /health is not degraded for an old open PR but is degraded for closed-unmerged or stalled merged approval", async () => {
   for (const [upstreamState, merged, previewOutcome, overdue] of [
-    ["open", false, "approved", false], ["closed", false, "rejected", true], ["closed", true, "approved", true]
+    ["open", false, "approved", false], ["closed", false, "rejected", true], ["closed", true, "approved", true], ["closed", true, "rejected", true]
   ]) {
     const store = new MemoryStateStore();
     await store.upsertSession({ sessionId: "pr", jobId: "pr", status: "submitted", submittedAt: "2026-09-01T00:00:00Z",
@@ -200,6 +200,7 @@ test("GET /health is not degraded for an old open PR but is degraded for closed-
     assert.equal(response.body.status, overdue ? "degraded" : "ok");
     assert.equal(response.body.settlement.waitingForMerge, overdue ? 0 : 1);
     assert.equal(response.body.settlement.overdueReview, overdue ? 1 : 0);
+    assert.doesNotMatch(JSON.stringify(response.body.warnings), /"sessionIds?"/);
   }
 });
 

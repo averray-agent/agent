@@ -184,7 +184,9 @@ export function createOperationalRoutes({
         ...buildOnboardingInventoryWarnings(productHealth.onboarding),
         ...buildSubmittedJobAutoVerifierWarnings(submittedJobAutoVerifierHealth),
         ...buildLockedTierWarnings(lockedTierHealth),
-        ...(githubPrReviewStatus?.warnings ?? []).filter((warning) => warning.code !== "github_pr_review_upstream_gone"),
+        ...(githubPrReviewStatus?.warnings ?? [])
+          .filter((warning) => warning.code !== "github_pr_review_upstream_gone")
+          .map(({ sessionId, sessionIds, ...warning }) => warning),
         ...(githubAuthors?.warnings ?? []),
         ...(service.receiptSignatureBackfill?.verify?.missing > 0 ? [{
           code: "verify_receipt_backfill_missing",
