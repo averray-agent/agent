@@ -224,11 +224,12 @@ export function createAdminJobsRoutes({
         throw new ValidationError("jobId is required.");
       }
       const updated = await service.updateJobLifecycle(jobId, {
+        ...(payload?.tombstone === true ? { tombstone: true } : {}),
         action: payload?.action,
         status: payload?.status,
         staleAt: payload?.staleAt,
         reason: payload?.reason
-      });
+      }, auth.wallet);
       respond(response, 200, {
         job: updated,
         jobLifecycle: service.getJobLifecycleSummary()
