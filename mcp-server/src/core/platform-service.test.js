@@ -1194,6 +1194,37 @@ test("curated resolved session projects closed without mutating catalogue lifecy
   assert.equal(service.getJobDefinition(definition.id).lifecycle.state, "open");
 });
 
+test("denylisted palavido-dev GitHub issues are hidden from public listing and claims", async () => {
+  const service = makePlatformService(
+    undefined,
+    undefined,
+    new MemoryStateStore(),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      source: {
+        type: "github_issue",
+        repo: "palavido-dev/gratis-gis",
+        issueNumber: 1344
+      }
+    }
+  );
+
+  assert.equal((await service.listJobsWithSessions()).length, 0);
+  assert.equal((await service.recommendJobs(WALLET)).length, 0);
+  await assert.rejects(
+    () => service.getPublicJobDefinition("parent-job-001"),
+    (error) => error.code === "job_not_found"
+  );
+  assert.equal((await service.listJobsWithSessions({ includeArchived: true })).length, 1);
+  await assert.rejects(
+    () => service.claimJob(WALLET, "parent-job-001", "http", "denylist-claim"),
+    (error) => error.code === "repo_denylisted"
+  );
+});
+
 test("listJobsWithSessions joins active session state onto job rows", async () => {
   const service = makePlatformService();
 

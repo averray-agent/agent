@@ -4,7 +4,13 @@ import { matchesPublicJobId } from "./public-job-identity.js";
 import { createGithubAuthorsProvider } from "../services/github-author-visibility.js";
 import { requireJobSnapshot } from "./job-snapshot.js";
 import { githubPrWorkerDefinition, isGithubPrJob } from "./github-pr-worker-contract.js";
-import { buildAverrayDisclosureFooter, buildAverrayDisclosureRequirement, inspectAverrayClaimantBinding } from "./maintainer-surface-policy.js";
+import {
+  buildAverrayDisclosureFooter,
+  buildAverrayDisclosureRequirement,
+  inspectAverrayClaimantBinding,
+  isGithubIssueRepoDenied,
+  loadMaintainerDenylistRepos
+} from "./maintainer-surface-policy.js";
 import { loadMaintainerRepoClaimCapConfig } from "./maintainer-repo-claim-cap.js";
 import {
   clearMaintainerRepoCooldown,
@@ -21,7 +27,7 @@ import {
   validateSubmissionContract
 } from "./job-execution-service.js";
 import { VerificationIngestionService } from "../services/verification-ingestion-service.js";
-import { ConfigError, ConflictError, InsufficientLiquidityError, ValidationError } from "./errors.js";
+import { ConfigError, ConflictError, InsufficientLiquidityError, NotFoundError, ValidationError } from "./errors.js";
 import { normalizeSubmission } from "./submission.js";
 import { buildPlatformCapabilities } from "./discovery-manifest.js";
 import {
@@ -132,6 +138,7 @@ export class PlatformService {
     this.workerDailyExposurePolicy = workerDailyExposurePolicy;
     this.catalogueDailyBudget = catalogueDailyBudget;
     this.depositClaimPriorityPolicy = depositClaimPriorityPolicy;
+    this.maintainerDenylistRepos = loadMaintainerDenylistRepos(process.env);
     this.workerProgressionService = undefined;
     this.catalogueLaneDiscipline = undefined;
     this.githubIssueIngestionScheduler = undefined;
@@ -195,7 +202,8 @@ export class PlatformService {
         catalogueDailyBudget: this.catalogueDailyBudget,
         depositClaimPriorityPolicy: this.depositClaimPriorityPolicy,
         repoClaimCap: loadMaintainerRepoClaimCapConfig(process.env),
-        repoCooldown: loadMaintainerRepoCooldownConfig(process.env)
+        repoCooldown: loadMaintainerRepoCooldownConfig(process.env),
+        denylistRepos: this.maintainerDenylistRepos
       }
     );
     this.verificationIngestionService = new VerificationIngestionService(
@@ -266,7 +274,8 @@ export class PlatformService {
       ...catalogOptions
     } = options;
     const jobs = this.jobCatalogService.listJobs({ ...catalogOptions, now })
-      .filter((job) => !jobId || matchesPublicJobId(job, jobId));
+      .filter((job) => !jobId || matchesPublicJobId(job, jobId))
+      .filter((job) => catalogOptions.includeArchived || !this.isPublicGithubIssueDenied(job));
     await this.refreshExternalPostingClaimability(jobs, { replace: !jobId });
     const rewardBank = jobs.length > 0
       ? await this.resolveRewardBankHealthForClaimability(now)
@@ -1221,6 +1230,9 @@ export class PlatformService {
         includeStale,
         now
       });
+    if (!session?.jobSnapshot && !includeArchived && this.isPublicGithubIssueDenied(definition)) {
+      throw new NotFoundError(`Unknown job: ${jobId}`, "job_not_found");
+    }
     return githubPrWorkerDefinition(restrictDesignatedJobForPublic(await this.attachClaimState(
       definition,
       { wallet: currentWallet ?? wallet, now }
@@ -1283,7 +1295,8 @@ export class PlatformService {
   }
 
   async recommendJobs(wallet) {
-    const recommendations = await this.jobCatalogService.recommendJobs(wallet);
+    const recommendations = (await this.jobCatalogService.recommendJobs(wallet))
+      .filter((recommendation) => !this.isPublicGithubIssueDenied(this.getJobDefinition(recommendation.jobId)));
     return this.depositClaimPriorityPolicy
       ? recommendations.map((recommendation) => ({
         ...recommendation,
@@ -1292,6 +1305,10 @@ export class PlatformService {
         )
       }))
       : recommendations;
+  }
+
+  isPublicGithubIssueDenied(job) {
+    return isGithubIssueRepoDenied(job, this.maintainerDenylistRepos);
   }
 
   async tierLadder(wallet) {
