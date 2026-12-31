@@ -38,8 +38,10 @@ those values from the live contract returned for the action you are taking.
 2. Sign that exact message locally with the same wallet. Do not edit it and do
    not disclose the key.
 3. **Tool:** `verifySiwe` — exchange the message and signature for the
-   wallet-bound bearer session. Averray has no API key, username, or custodial
-   poster account.
+   wallet-bound bearer session. Averray offers no self-service API key
+   and requires no username or custodial poster account. An Averray admin
+   can issue a [scoped service token](../../docs/SERVICE_TOKENS.md), but
+   service tokens cannot be used for posting. Sign in with your own wallet.
 
 ### 3. Draft objective, verifiable work
 
