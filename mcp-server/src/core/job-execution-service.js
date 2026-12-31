@@ -34,9 +34,11 @@ import {
   resolveClaimEconomicsDecision
 } from "./claim-economics.js";
 import {
+  DEFAULT_MAINTAINER_DENYLIST,
   DEFAULT_OPEN_PR_CAP_PER_REPO,
   appendAverrayDisclosureFooter,
   countOpenGithubPullRequestsForRepo,
+  isGithubIssueRepoDenied,
   normalizeRepo
 } from "./maintainer-surface-policy.js";
 import {
@@ -134,6 +136,9 @@ export class JobExecutionService {
       : DEFAULT_OPEN_PR_CAP_PER_REPO;
     this.repoClaimCap = normalizeMaintainerRepoClaimCapConfig(maintainerSurfaceConfig.repoClaimCap);
     this.repoCooldown = normalizeMaintainerRepoCooldownConfig(maintainerSurfaceConfig.repoCooldown);
+    this.denylistRepos = Array.isArray(maintainerSurfaceConfig.denylistRepos)
+      ? maintainerSurfaceConfig.denylistRepos
+      : DEFAULT_MAINTAINER_DENYLIST;
     this.repoClaimCapWouldRefuse = 0;
     this.repoClaimCapAmbiguous = 0;
     this.repoClaimCapHydrated = false;
@@ -167,6 +172,13 @@ export class JobExecutionService {
 
   async claimLoadedJob(wallet, jobId, protocol, idempotencyKey, job, claimantAttribution) {
     if (job?.source?.type === "github_issue") {
+      if (isGithubIssueRepoDenied(job, this.denylistRepos)) {
+        throw new ConflictError(
+          `Job ${jobId} is not claimable because ${job.source.repo} is denylisted.`,
+          "repo_denylisted",
+          { repo: job.source.repo }
+        );
+      }
       return this.claimGithubIssueUnderRepoCap(wallet, jobId, protocol, idempotencyKey, job, claimantAttribution);
     }
     return this.dispatchClaim(wallet, jobId, protocol, idempotencyKey, job, claimantAttribution);

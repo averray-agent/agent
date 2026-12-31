@@ -20,6 +20,15 @@ test("denylist blocks seeded security and standards repositories", () => {
   assert.equal(isRepoDenied("example/project"), false);
 });
 
+test("owner wildcard denylist matches every repository under palavido-dev", () => {
+  assert.equal(isRepoDenied("palavido-dev/gratis-gis"), true);
+  assert.equal(isRepoDenied("Palavido-Dev/Gratis-GIS"), true);
+  assert.equal(isRepoDenied("https://github.com/palavido-dev/gratis-gis"), true);
+  assert.equal(isRepoDenied("palavido-dev/another-repo"), true);
+  assert.equal(isRepoDenied("palavido-developer/gratis-gis"), false);
+  assert.equal(isRepoDenied("other/palavido-dev"), false);
+});
+
 test("policy scanner distinguishes AI bans from disclosure requirements", () => {
   assert.deepEqual(scanPolicyText("AI generated pull requests are not accepted.").allowed, false);
   assert.equal(scanPolicyText("Please stop submitting Averray pull requests.").reason, "maintainer_stop_signal");

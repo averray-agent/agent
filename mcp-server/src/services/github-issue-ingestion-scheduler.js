@@ -6,9 +6,10 @@ import {
   upsertScheduledIngestedJob
 } from "./ingested-job-upsert.js";
 import {
+  DEFAULT_MAINTAINER_DENYLIST,
   DEFAULT_OPEN_PR_CAP_PER_REPO,
-  DEFAULT_SECURITY_STANDARDS_DENYLIST,
-  parseRepoList
+  isGithubIssueRepoDenied,
+  loadMaintainerDenylistRepos
 } from "../core/maintainer-surface-policy.js";
 import { GuardedSchedulerLoop, ingestionSchedulerOutcome, schedulerRunTimeoutMs } from "./guarded-scheduler-loop.js";
 import { positiveGithubRepoId } from "../core/maintainer-repo-claim-cap.js";
@@ -32,7 +33,7 @@ export class GithubIssueIngestionScheduler {
     maxJobsPerQuery = 2,
     maxOpenJobs = 20,
     openPrCap = DEFAULT_OPEN_PR_CAP_PER_REPO,
-    denylistRepos = DEFAULT_SECURITY_STANDARDS_DENYLIST,
+    denylistRepos = DEFAULT_MAINTAINER_DENYLIST,
     scanRepoPolicies = false,
     githubToken = undefined,
     retirementBatchSize = 10,
@@ -323,6 +324,7 @@ export class GithubIssueIngestionScheduler {
   async finishWithRetirement(summary, now) {
     // Lifecycle retirement hides future supply; it never deletes definitions or
     // mutates sessions. A worker's own merged PR may have closed the upstream.
+    await this.retireDenylistedGithubJobs(summary, now);
     const listed = this.platformService.listJobs().filter((job) =>
       job.source?.type === "github_issue");
     const ids = new Set(listed.map(({ id }) => id));
@@ -372,6 +374,41 @@ export class GithubIssueIngestionScheduler {
       }
     }
     return this.finishRun(summary);
+  }
+
+  async retireDenylistedGithubJobs(summary, now) {
+    const listed = this.platformService.listJobs().filter((job) =>
+      isGithubIssueRepoDenied(job, this.denylistRepos));
+    for (const job of listed) {
+      if (this.dryRun) {
+        summary.wouldRetireCount += 1;
+        continue;
+      }
+      const data = {
+        jobId: job.id,
+        repo: job.source.repo,
+        issueNumber: job.source.issueNumber,
+        closeReason: "repo_denylisted"
+      };
+      try {
+        await this.platformService.updateJobLifecycle(job.id, {
+          action: "archive",
+          reason: "repo_denylisted"
+        });
+        summary.retiredCount += 1;
+        this.eventBus?.publish?.({
+          id: `catalogue-denylist-retired-${job.id}-${now.getTime()}`,
+          topic: "catalogue.upstream_retired",
+          jobId: job.id,
+          timestamp: now.toISOString(),
+          data
+        });
+        this.logger.info?.(data, "catalogue.denylist_retired");
+      } catch (error) {
+        summary.errors.push({ jobId: job.id, message: "denylist_retirement_failed" });
+        this.logger.warn?.({ jobId: job.id, err: error }, "catalogue.denylist_retirement_failed");
+      }
+    }
   }
 
   async readUpstreamIssue(job, previous) {
@@ -447,10 +484,7 @@ export function loadGithubIssueIngestionConfig(env = process.env) {
     maxJobsPerQuery: parsePositiveInt(env.GITHUB_INGEST_MAX_JOBS_PER_QUERY, 2),
     maxOpenJobs: parsePositiveInt(env.GITHUB_INGEST_MAX_OPEN_JOBS, 20),
     openPrCap: parsePositiveInt(env.MAINTAINER_OPEN_PR_CAP ?? env.GITHUB_INGEST_OPEN_PR_CAP, DEFAULT_OPEN_PR_CAP_PER_REPO),
-    denylistRepos: [
-      ...DEFAULT_SECURITY_STANDARDS_DENYLIST,
-      ...parseRepoList(env.MAINTAINER_DENYLIST_REPOS ?? env.GITHUB_INGEST_DENYLIST_REPOS)
-    ],
+    denylistRepos: loadMaintainerDenylistRepos(env),
     scanRepoPolicies: parseBooleanEnv(env.GITHUB_INGEST_POLICY_SCAN_ENABLED),
     githubToken: env.GITHUB_TOKEN?.trim() || undefined
   };
