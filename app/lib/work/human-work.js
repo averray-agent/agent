@@ -109,6 +109,38 @@ export function isTerminalSessionStatus(status) {
   return TERMINAL_SESSION_STATUSES.has(String(status ?? "").trim().toLowerCase());
 }
 
+const budgetReasons = new Set([
+  "catalogue_newcomer_budget_exhausted", "catalogue_daily_budget_exhausted", "daily_exposure_budget_reached"
+]);
+
+/** @param {{ preflight?: unknown, error?: unknown }} input */
+export function claimRetry({ preflight, error }) {
+  const body = error?.body;
+  const budgets = body
+    ? [{ ...body.details, reason: body.details?.reason ?? body.error }]
+    : [preflight?.catalogueDailyBudget, preflight?.dailyExposure];
+  let missing = false;
+  let latest = null;
+  for (const budget of budgets) {
+    if (!budget || budget.eligible === true || (budget.reason && !budgetReasons.has(budget.reason))) continue;
+    const value = budget.retryAfter;
+    if (value == null) {
+      missing = true;
+      continue;
+    }
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u.test(value)) continue;
+    const time = Date.parse(value);
+    if (Number.isFinite(time) && (latest === null || time > latest)) latest = time;
+  }
+  if (latest === null) return missing ? { at: null, message: "No retry time available" } : null;
+  const local = new Date(latest).toLocaleString(undefined, {
+    year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+    second: "2-digit", timeZoneName: "short"
+  });
+  const utc = new Date(latest).toISOString().slice(0, 19).replace("T", " ");
+  return { at: latest, message: `You can try again from ${local} (${utc} UTC).` };
+}
+
 export function buildClaimTerms({ listing, definition, preflight, eligibility, netReward }) {
   const rewardAmount = firstFinite(definition?.rewardAmount, listing?.reward?.amount, listing?.rewardAmount);
   const rewardAsset = firstString(definition?.rewardAsset, listing?.reward?.asset, listing?.rewardAsset, "asset") ?? "asset";
@@ -140,6 +172,7 @@ export function buildClaimTerms({ listing, definition, preflight, eligibility, n
     waiverApplied,
     gasBrokered,
     eligible: preflight ? preflight.eligible === true && !refusalReason : !refusalReason,
+    retry: preflight?.eligible === false ? claimRetry({ preflight }) : null,
     refusalReason: refusalReason ?? null
   };
 }

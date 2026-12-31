@@ -91,13 +91,15 @@ export class CatalogueDailyBudget {
       if (eligible && newcomer && (this.newcomerUnits === 0n ||
           current.newcomer.totalUnits + candidate.totalUnits > this.newcomerUnits)) {
         const pool = poolStatus(this.newcomerUnits, current.newcomer);
+        const retryAfter = newcomerRetryAfter(current.newcomer, candidate.totalUnits, this.newcomerUnits);
         return {
           eligible: false,
           applies: true,
           status: "exceeded",
           reason: "catalogue_newcomer_budget_exhausted",
           newcomer: pool,
-          retryAfter: newcomerRetryAfter(current.newcomer, candidate.totalUnits, this.newcomerUnits),
+          retryAfter,
+          ...(retryAfter ? { retryAfterSeconds: Math.max(0, Math.ceil((Date.parse(retryAfter) - evaluatedAt.getTime()) / 1_000)) } : {}),
           graduationRule: catalogueAccess?.graduationRule ?? "Graduate by settling approved catalogue jobs.",
           message: "This claim exceeds the shared rolling 24-hour allowance for newcomers. External poster-funded work does not use this allowance."
         };
