@@ -154,10 +154,11 @@ export function parseSiweMessage(message) {
  * retain their checksummed return shape; SS58 identities retain their exact,
  * case-sensitive representation.
  */
-export function verifySiweMessage(message, signature, { expectedDomain, expectedChainId }) {
+export function verifySiweMessage(message, signature, { expectedDomain, expectedChainId, appOrigins = [] }) {
   const parsed = parseSiweMessage(message);
 
-  if (expectedDomain && parsed.domain !== expectedDomain) {
+  if (expectedDomain && parsed.domain !== expectedDomain &&
+      !appOrigins.some(({ host, origin }) => parsed.domain === host && parsed.uri === origin)) {
     throw new AuthenticationError(
       `SIWE domain mismatch: expected ${expectedDomain}, got ${parsed.domain}.`,
       "siwe_domain_mismatch"
