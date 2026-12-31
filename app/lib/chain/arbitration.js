@@ -1,5 +1,5 @@
 import { encodeFunctionData, parseAbi } from "viem";
-import { HUB_CHAIN_ID } from "../auth/wallet-provider.js";
+import { assertWalletCanSend, HUB_CHAIN_ID } from "../auth/wallet-provider.js";
 
 const ABI = parseAbi(["function resolveDispute(bytes32 jobId,uint256 workerPayout,bytes32 reasonCode,string metadataURI)"]);
 const address = /^0x[a-fA-F0-9]{40}$/u;
@@ -30,6 +30,7 @@ export function arbitrationSigningState({ prepared, live, account, chainId }) {
 }
 
 export async function sendPreparedArbitration({ prepared, provider, getLive, sendTransaction }) {
+  await assertWalletCanSend(provider);
   const [accounts, chainId, live] = await Promise.all([
     provider.request({ method: "eth_accounts" }), provider.request({ method: "eth_chainId" }), getLive()
   ]);

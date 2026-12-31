@@ -6,7 +6,7 @@ import { WalletQrCode } from "@/components/auth/WalletQrCode";
 import { useBoundedApi } from "@/lib/api/hooks";
 import { swrFetcher } from "@/lib/api/client";
 import { useWalletConnection } from "@/lib/auth/use-wallet-provider";
-import { connectWallet, cancelWalletPairing, getActiveWalletProvider, sendWalletTransaction, type WalletProviderKind } from "@/lib/auth/wallet-provider.js";
+import { assertWalletCanSend, connectWallet, cancelWalletPairing, getActiveWalletProvider, sendWalletTransaction, type WalletProviderKind } from "@/lib/auth/wallet-provider.js";
 import { arbitrationSigningState, arbitrationWalletOptions, sendPreparedArbitration, type PreparedArbitration, type LiveArbitration } from "@/lib/chain/arbitration.js";
 
 const button = "rounded-lg border border-[var(--avy-line)] px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-40";
@@ -17,6 +17,7 @@ export function ArbitrationSigningPanel({ disputeId, prepared }: { disputeId: st
   const options = arbitrationWalletOptions(wallet.walletConnectAvailable);
   const detailKey = `/disputes/${encodeURIComponent(disputeId)}`;
   const detail = useBoundedApi<DisputeRead>(detailKey, { refreshInterval: 4_000, dedupingInterval: 1_000 });
+  const [restriction, setRestriction] = useState<string | null>(null);
   const [chainId, setChainId] = useState<number | null>(null);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -25,16 +26,23 @@ export function ArbitrationSigningPanel({ disputeId, prepared }: { disputeId: st
   useEffect(() => {
     let cancelled = false;
     const refresh = async () => {
-      if (wallet.status !== "connected") { setChainId(null); return; }
+      if (wallet.status !== "connected") { setRestriction(null); setChainId(null); return; }
       try {
         const { provider } = await getActiveWalletProvider();
+        await assertWalletCanSend(provider);
+        if (!cancelled) setRestriction(null);
         const chain = Number(await provider.request({ method: "eth_chainId" }));
         if (!cancelled) setChainId(chain);
         if (txHash) {
           const receipt = await provider.request({ method: "eth_getTransactionReceipt", params: [txHash] }) as { status?: string } | null;
           if (!cancelled) setReceiptState(receipt ? Number(receipt.status) === 1 ? "confirmed on chain; waiting for convergence" : "reverted — no resolution" : "pending");
         }
-      } catch { if (!cancelled) setChainId(null); }
+      } catch (cause) {
+        if (!cancelled) {
+          setRestriction(cause instanceof Error ? cause.message : "Wallet unavailable.");
+          setChainId(null);
+        }
+      }
     };
     void refresh();
     const timer = setInterval(() => void refresh(), 4_000);
@@ -77,7 +85,7 @@ export function ArbitrationSigningPanel({ disputeId, prepared }: { disputeId: st
       <div><dt>Registered arbitrator / connected account</dt><dd>{prepared.arbitrator}<br />{wallet.account ?? "Not connected"}</dd></div>
       <div><dt>Live escrow / wallet chain</dt><dd>{detail.data?.live?.state === 5 ? "Disputed" : detail.data?.live?.state === 6 ? "Closed" : "Not available for arbitration"} / {chainId ?? "unknown"}</dd></div>
     </dl>}
-    <p className="text-sm" role="status">{detail.data?.convergenceStatus === "confirmed" ? "Resolved on chain, converged." : detail.data?.chainStatus === "confirmed" ? "Resolved on chain; local convergence pending." : txHash ? receiptState : guard.reason}</p>
+    <p className="text-sm" role="status">{detail.data?.convergenceStatus === "confirmed" ? "Resolved on chain, converged." : detail.data?.chainStatus === "confirmed" ? "Resolved on chain; local convergence pending." : txHash ? receiptState : restriction ?? guard.reason}</p>
     {detail.data?.warning && <p role="alert">Chain payout differs from preparation: expected {detail.data.warning.expected} raw; actual {detail.data.warning.actual} raw. The receipt uses the chain payout.</p>}
     {txHash && <p className="break-all text-xs">Transaction: {txHash}</p>}
     <button type="button" className={button} disabled={!guard.allowed || sending || Boolean(txHash)} onClick={() => void sign()}>{sending ? "Waiting for wallet…" : "Sign with the arbitrator wallet"}</button>

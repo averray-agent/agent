@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
+import { createWalletProviderController } from "../auth/wallet-provider.js";
 import { Interface, encodeBytes32String } from "ethers";
 import { arbitrationSigningState, sendPreparedArbitration, arbitrationWalletOptions } from "./arbitration.js";
 const account = `0x${"aa".repeat(20)}`;
@@ -56,4 +57,24 @@ test("drawer wires guarded signing, both wallet options, and prepare without a b
   assert.match(drawer, /if \(hardware\) \{[\s\S]*?\/prepare[\s\S]*?return;/);
   const human = readFileSync(new URL("../../components/sessions/HumanVerdictPanel.tsx", import.meta.url), "utf8");
   assert.match(human, /key.startsWith\("\/session"\)/, "refresh singular /session?sessionId= detail as well as timeline and list");
+});
+
+test("a fully approved phone session sends one prepared ruling on Hub", async () => {
+  const sent = [];
+  const provider = {
+    session: { namespaces: { eip155: {
+      accounts: [`eip155:${prepared.chainId}:${account}`], methods: ["personal_sign", "eth_sendTransaction"]
+    } } },
+    async request({ method, params }) {
+      if (method === "eth_accounts") return [account];
+      if (method === "eth_chainId") return prepared.chainId;
+      assert.equal(method, "eth_sendTransaction");
+      sent.push(params);
+    }
+  };
+  const controller = createWalletProviderController({ projectId: "test", walletConnectEnabled: true,
+    createWalletConnectProvider: async () => provider });
+  await controller.connect("walletconnect");
+  await sendPreparedArbitration({ prepared, provider, getLive: async () => live, sendTransaction: controller.sendTransaction });
+  assert.deepEqual(sent, [[{ from: account, to: prepared.to, data: prepared.data, value: "0x0" }]]);
 });
