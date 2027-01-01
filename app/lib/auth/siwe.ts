@@ -15,6 +15,7 @@ import { setClientToken } from "@/lib/api/client";
 import { completeSiwe, prepareSiwe, type PreparedSiwe } from "./siwe-core.js";
 import {
   connectWallet,
+  walletRevision,
   type WalletProviderKind,
 } from "./wallet-provider.js";
 
@@ -29,28 +30,40 @@ export { WalletUnavailableError } from "./wallet-provider.js";
 
 export interface PreparedSignIn extends PreparedSiwe {
   kind: WalletProviderKind;
+  revision: number;
 }
 
-export async function prepareSignIn(kind?: WalletProviderKind): Promise<PreparedSignIn> {
+export async function prepareSignIn(kind?: WalletProviderKind, uuid?: string, signal?: AbortSignal): Promise<PreparedSignIn> {
   if (typeof window === "undefined") {
     throw new Error("prepareSignIn() must run in the browser");
   }
-  const active = await connectWallet(kind);
+  const active = await connectWallet(kind, uuid);
+  signal?.throwIfAborted();
+  const revision = walletRevision();
   const prepared = await prepareSiwe({
     provider: active.provider,
+    account: active.account,
+    signal,
     fetcher: fetch,
     nonceUrl: apiUrl("/auth/nonce"),
   });
-  return { ...prepared, kind: active.kind };
+  return { ...prepared, kind: active.kind, revision };
 }
 
-export async function completeSignIn(prepared: PreparedSignIn): Promise<AuthSession> {
+export async function completeSignIn(prepared: PreparedSignIn, signal?: AbortSignal): Promise<AuthSession> {
+  function assertCurrent() {
+    signal?.throwIfAborted();
+    if (prepared.revision !== walletRevision()) throw new Error("Wallet changed. Sign in again.");
+  }
   const session = await completeSiwe({
     prepared,
+    signal,
+    assertCurrent,
     fetcher: fetch,
     verifyUrl: apiUrl("/auth/verify"),
   });
 
+  assertCurrent();
   writeSession(session);
   setClientToken(session.token);
   return session;

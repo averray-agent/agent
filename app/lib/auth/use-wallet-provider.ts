@@ -20,6 +20,8 @@ const serverSnapshot: WalletProviderSnapshot = {
   pairingUri: null,
   pairingExpiresAt: null,
   sessionExpiresAt: null,
+  browserWallets: [],
+  missingWallet: false,
   injectedAvailable: false,
   walletConnectAvailable: false,
   errorCode: null,
