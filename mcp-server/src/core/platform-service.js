@@ -186,6 +186,12 @@ export class PlatformService {
       this.getClaimEconomicsPreview.bind(this)
     );
     this.catalogueMutations = new CatalogueMutations(this.jobCatalogService, this.stateStore);
+    this.catalogueDailyBudget?.newcomerHolds?.attachRuntime?.({
+      eventBus: this.eventBus,
+      workerExposurePolicy: this.workerExposurePolicy,
+      getJobDefinition: this.getJobDefinition.bind(this),
+      newcomerBudgetRaw: this.catalogueDailyBudget.newcomerUnits
+    });
     this.jobExecutionService = new JobExecutionService(
       this.stateStore,
       this.blockchainGateway,
@@ -1199,6 +1205,32 @@ export class PlatformService {
     return this.jobCatalogService.getJobDefinition(jobId);
   }
 
+  requireCatalogueNewcomerHolds() {
+    const holds = this.catalogueDailyBudget?.newcomerHolds;
+    if (!holds) {
+      throw new ValidationError("Catalogue newcomer holds are not configured.");
+    }
+    holds.attachRuntime({
+      eventBus: this.eventBus,
+      workerExposurePolicy: this.workerExposurePolicy,
+      getJobDefinition: this.getJobDefinition.bind(this),
+      newcomerBudgetRaw: this.catalogueDailyBudget.newcomerUnits
+    });
+    return holds;
+  }
+
+  async createCatalogueNewcomerHold(input, adminWallet) {
+    return this.requireCatalogueNewcomerHolds().createHold({ ...input, adminWallet });
+  }
+
+  async revokeCatalogueNewcomerHold(holdId, input, adminWallet) {
+    return this.requireCatalogueNewcomerHolds().revokeHold(holdId, { ...input, adminWallet });
+  }
+
+  async listCatalogueNewcomerHolds(filters = {}) {
+    return this.requireCatalogueNewcomerHolds().listActiveHolds(filters);
+  }
+
   /**
    * Synchronous lookup of every child job posted from a given parent
    * session. Used by HTTP routes that need a slim sub-contracting
@@ -1433,7 +1465,7 @@ export class PlatformService {
       const catalogueDailyBudget = this.catalogueDailyBudget
         && workerExposure?.eligible !== false
         && dailyExposure?.eligible !== false
-        ? await this.catalogueDailyBudget.evaluate({ job, workerExposure, catalogueAccess: dailyExposure?.catalogueAccess })
+        ? await this.catalogueDailyBudget.evaluate({ wallet, job, workerExposure, catalogueAccess: dailyExposure?.catalogueAccess })
         : undefined;
       const exposureDecision = workerExposure?.eligible === false
         ? workerExposure
@@ -1456,6 +1488,7 @@ export class PlatformService {
           catalogueAccess: dailyExposure.catalogueAccess
         } : {}),
         ...(catalogueDailyBudget ? { catalogueDailyBudget } : {}),
+        ...(catalogueDailyBudget?.newcomerHold ? { newcomerHold: catalogueDailyBudget.newcomerHold } : {}),
         failureStates: exposureDecision?.eligible === true
           ? result.failureStates
           : [

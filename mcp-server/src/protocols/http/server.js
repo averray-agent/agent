@@ -23,6 +23,7 @@ import { createAdminCreditRoutes } from "./admin-credit-routes.js";
 import { createAdminGithubRoutes } from "./admin-github-routes.js";
 import { createAdminMaintainerCooldownRoutes } from "./admin-maintainer-cooldown-routes.js";
 import { createAdminJobsRoutes } from "./admin-jobs-routes.js";
+import { createAdminCatalogueNewcomerHoldRoutes } from "./admin-catalogue-newcomer-hold-routes.js";
 import { createAdminArrivalAlertRoutes } from "./admin-arrival-alert-routes.js";
 import { createAdminArrivalSessionRoutes } from "./admin-arrival-session-routes.js";
 import { createAdminJourneyRoutes } from "./admin-journey-routes.js";
@@ -571,6 +572,15 @@ const handleAdminL3PostingRoute = createAdminL3PostingRoutes({
 const handleTransparencyRoute = createTransparencyRoutes({
   respond,
   transparencyService,
+});
+
+const handleAdminCatalogueNewcomerHoldRoute = createAdminCatalogueNewcomerHoldRoutes({
+  authMiddleware,
+  enforceLimit,
+  rateLimitConfig,
+  readJsonBody,
+  respond,
+  service,
 });
 
 const handleAdminJobsRoute = createAdminJobsRoutes({
@@ -1227,6 +1237,10 @@ const server = createServer(async (request, response) => {
     }
 
     if (await handleShareRoute({ request, response, url, pathname })) {
+      return;
+    }
+
+    if (await handleAdminCatalogueNewcomerHoldRoute({ request, response, url, pathname })) {
       return;
     }
 
