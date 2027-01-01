@@ -3,6 +3,7 @@ import canonicalize from "canonicalize";
 export const BADGE_RECEIPT_JWKS_PATH = "/.well-known/badge-receipt-jwks.json";
 export const BADGE_RECEIPT_KID = "badge-1";
 export const BADGE_RECEIPT_TYP = "averray-badge-receipt+jws";
+export const BADGE_RECEIPT_ALG = "ES256";
 
 /** @typedef {{state: "verified", kid: string, alg: string, signedAt: string} | {state: "unsigned"} | {state: "failed" | "unavailable", error: string}} ReceiptVerificationResult */
 
@@ -41,11 +42,15 @@ export async function verifyReceiptSignature({
     return failed("Receipt signature has an invalid shape.");
   }
 
-  const alg = nonEmptyString(signature.alg);
+  const signatureAlg = resolveReceiptSignatureAlg(signature.alg);
+  if (!signatureAlg.ok) {
+    return failed(signatureAlg.error);
+  }
+  const alg = signatureAlg.alg;
   const kid = nonEmptyString(signature.kid);
   const sig = nonEmptyString(signature.sig);
   const signedAt = nonEmptyString(signature.signedAt);
-  if (alg !== "ES256" || kid !== BADGE_RECEIPT_KID || !sig || !signedAt) {
+  if (kid !== BADGE_RECEIPT_KID || !sig || !signedAt) {
     return failed("Receipt signature metadata is malformed or uses an unsupported key.");
   }
   if (!cryptoImpl?.subtle || typeof fetchImpl !== "function") {
@@ -70,7 +75,14 @@ export async function verifyReceiptSignature({
     return failed("Receipt signature contains invalid base64url or protected-header JSON.");
   }
 
-  if (!hasExactProtectedHeader(protectedHeader, signedAt)) {
+  const headerAlg = resolveReceiptSignatureAlg(protectedHeader?.alg);
+  if (!headerAlg.ok) {
+    return failed(headerAlg.error);
+  }
+  if (headerAlg.alg !== alg) {
+    return failed("Protected header algorithm does not match signature.alg.");
+  }
+  if (!hasExactProtectedHeader(protectedHeader, signedAt, alg)) {
     return failed("Protected header does not integrity-bind alg, kid, typ, and signedAt.");
   }
 
@@ -160,12 +172,39 @@ export function resolveReceiptJwksUrl(
     : `/api${BADGE_RECEIPT_JWKS_PATH}`;
 }
 
-function hasExactProtectedHeader(value, signedAt) {
+/**
+ * Signed receipts MUST include `alg`. A missing identifier is rejected.
+ * Unknown algorithms fail closed.
+ *
+ * @param {unknown} value
+ * @returns {{ok: true, alg: string} | {ok: false, error: string}}
+ */
+export function resolveReceiptSignatureAlg(value) {
+  if (value === undefined || value === null) {
+    return {
+      ok: false,
+      error: `Receipt signature is missing the required algorithm identifier. Signed receipts must set alg to ${BADGE_RECEIPT_ALG}.`,
+    };
+  }
+  if (typeof value !== "string" || !value.trim()) {
+    return { ok: false, error: "Receipt signature algorithm identifier is malformed." };
+  }
+  const alg = value.trim();
+  if (alg !== BADGE_RECEIPT_ALG) {
+    return {
+      ok: false,
+      error: `Unsupported receipt signature algorithm ${JSON.stringify(alg)}. Averray currently verifies ${BADGE_RECEIPT_ALG}; unknown algorithms are rejected.`,
+    };
+  }
+  return { ok: true, alg };
+}
+
+function hasExactProtectedHeader(value, signedAt, alg) {
   if (!isPlainObject(value)) return false;
   const keys = Object.keys(value).sort();
   return keys.length === 4
     && keys.join(",") === "alg,kid,signedAt,typ"
-    && value.alg === "ES256"
+    && value.alg === alg
     && value.kid === BADGE_RECEIPT_KID
     && value.typ === BADGE_RECEIPT_TYP
     && value.signedAt === signedAt;
@@ -177,7 +216,7 @@ function isExpectedJwk(value) {
     && value.kid === BADGE_RECEIPT_KID
     && value.kty === "EC"
     && value.crv === "P-256"
-    && value.alg === "ES256"
+    && value.alg === BADGE_RECEIPT_ALG
     && (value.use === undefined || value.use === "sig");
 }
 

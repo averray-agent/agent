@@ -40,7 +40,7 @@ only when a real non-zero wallet and a real timestamp are both available.
 Run receipts use the same dedicated receipt key and verification surface as
 badge receipts:
 
-- algorithm: detached ES256 JWS
+- algorithm: detached ES256 JWS, identified as `"alg": "ES256"` on new receipts
 - key id: `badge-1`
 - JWKS: `/.well-known/badge-receipt-jwks.json`
 - canonicalization: RFC 8785 JSON Canonicalization Scheme
@@ -50,6 +50,7 @@ apply the exact procedure in
 [`agent-badge-v1.md`](agent-badge-v1.md#exact-canonicalization-and-signing-bytes).
 The protected header type remains `averray-badge-receipt+jws` for compatibility
 with the already-published `badge-1` receipt verifier; key usage remains
-separate from the chain verifier key.
+separate from the chain verifier key. Verifiers reject a missing
+`signature.alg` and any unknown algorithm identifier.
 
 The normative JSON shape is [`run-receipt-v1.json`](run-receipt-v1.json).

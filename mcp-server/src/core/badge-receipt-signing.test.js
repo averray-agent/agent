@@ -8,8 +8,10 @@ import { p256 } from "@noble/curves/nist.js";
 
 import {
   canonicalBadgeReceiptBytes,
+  inspectBadgeReceiptSignature,
   KmsBadgeReceiptSigner,
   loadBadgeReceiptSigningConfig,
+  resolveBadgeReceiptSignatureAlg,
   verifyBadgeReceiptSignature,
 } from "./badge-receipt-signing.js";
 import { ConfigError } from "./errors.js";
@@ -186,6 +188,56 @@ test("receipt signing config is optional only outside production", () => {
     () => loadBadgeReceiptSigningConfig({ NODE_ENV: "production" }),
     (error) => error instanceof ConfigError && /required in production/u.test(error.message),
   );
+});
+
+test("new receipts emit an explicit ES256 algorithm identifier", async () => {
+  const { config, kmsClient } = makeFixture();
+  const signer = new KmsBadgeReceiptSigner(config, { kmsClient });
+  await signer.initialize();
+  const signature = await signer.signDocument({ name: "fixture" });
+  assert.equal(signature.alg, "ES256");
+  assert.deepEqual(resolveBadgeReceiptSignatureAlg(signature.alg), {
+    ok: true,
+    alg: "ES256",
+  });
+});
+
+test("receipts missing signature.alg are rejected clearly", async () => {
+  const { config, kmsClient } = makeFixture();
+  const signer = new KmsBadgeReceiptSigner(config, {
+    kmsClient,
+    now: () => new Date("2026-07-11T18:00:00.000Z"),
+  });
+  await signer.initialize();
+  const unsigned = { name: "Averray badge", averray: { sessionId: "session-missing-alg" } };
+  const signature = await signer.signDocument(unsigned);
+  const { alg: _alg, ...unsignedAlg } = signature;
+  const document = { ...unsigned, signature: unsignedAlg };
+  const jwk = signer.getJwks().keys[0];
+  const inspected = inspectBadgeReceiptSignature(document, jwk);
+
+  assert.equal(Object.hasOwn(document.signature, "alg"), false);
+  assert.equal(verifyBadgeReceiptSignature(document, jwk), false);
+  assert.equal(inspected.ok, false);
+  assert.match(inspected.error, /missing the required algorithm identifier/u);
+  assert.equal(resolveBadgeReceiptSignatureAlg(undefined).ok, false);
+});
+
+test("unknown receipt signature algorithms are rejected clearly", async () => {
+  const { config, kmsClient } = makeFixture();
+  const signer = new KmsBadgeReceiptSigner(config, { kmsClient });
+  await signer.initialize();
+  const unsigned = { name: "Averray badge" };
+  const signature = await signer.signDocument(unsigned);
+  const document = { ...unsigned, signature: { ...signature, alg: "ML-DSA-65" } };
+  const jwk = signer.getJwks().keys[0];
+  const inspected = inspectBadgeReceiptSignature(document, jwk);
+
+  assert.equal(verifyBadgeReceiptSignature(document, jwk), false);
+  assert.equal(inspected.ok, false);
+  assert.match(inspected.error, /Unsupported receipt signature algorithm "ML-DSA-65"/u);
+  assert.match(inspected.error, /unknown algorithms are rejected/u);
+  assert.equal(resolveBadgeReceiptSignatureAlg("secp256k1-eip191").ok, false);
 });
 
 test("only the explicit isolated HTTP smoke harness can disable receipt signing", () => {

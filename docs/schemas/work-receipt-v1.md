@@ -24,9 +24,12 @@ aliases changes the id.
 
 The detached ES256 signature still covers the complete unsigned document
 (everything except `signature`), including `receiptId`, `canonicalUrl`, and
-`signers`. Verification uses key `badge-1` from
-`/.well-known/badge-receipt-jwks.json` and the canonicalization procedure in
+`signers`. New signed receipts MUST include the explicit algorithm
+identifier `"alg": "ES256"` on the `signature` object. Verification uses key
+`badge-1` from `/.well-known/badge-receipt-jwks.json` and the
+canonicalization procedure in
 [`agent-badge-v1.md`](agent-badge-v1.md#exact-canonicalization-and-signing-bytes).
+Verifiers reject a missing `alg` and any unknown algorithm identifier.
 
 ## Accounting
 

@@ -31,6 +31,14 @@ published at `/.well-known/badge-receipt-jwks.json`. An absent `signature`
 means the stored document is unsigned; consumers must not treat absence as a
 verification failure or invent a signature for legacy data.
 
+`alg` is the explicit signature algorithm identifier. Signed Averray
+receipts MUST set `"alg": "ES256"` (ECDSA P-256 with SHA-256, the current
+receipt scheme). Receipt verification has required ES256 since signing was
+introduced, and JWS requires `alg` in the protected header. Verifiers MUST
+reject a missing `alg` with a clear error. Any other algorithm identifier
+MUST be rejected with a clear unsupported-algorithm error. Do not guess a
+post-quantum or hybrid scheme from key material alone.
+
 `GET /badges` returns `{items, limit, nextCursor}`, default 50 rows (formerly
 100 sessions, potentially two rows per session). Follow every cursor for the
 complete list. Each item uses [averray.badge-list-item.v1](badge-list-item-v1.json):
@@ -51,7 +59,8 @@ Third parties reproduce the signed bytes as follows:
 3. Canonicalize and UTF-8 encode the protected header
    `{"alg":"ES256","kid":"badge-1","signedAt":"<the signature object's signedAt value>","typ":"averray-badge-receipt+jws"}`
    using the same rule. Verifiers must require the protected `signedAt` to
-   equal the exposed `signature.signedAt` value.
+   equal the exposed `signature.signedAt` value. `signature.alg` and the
+   protected `alg` MUST both be present and equal `ES256`.
 4. Form the ASCII JWS signing input
    `base64url(protected-header) + "." + base64url(canonical-badge-bytes)`.
 5. SHA-256 hash that signing input and verify the ES256 signature from `sig`

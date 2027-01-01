@@ -8,6 +8,7 @@ import {
   BADGE_RECEIPT_KID,
   BADGE_RECEIPT_TYP,
   receiptHasSignature,
+  resolveReceiptSignatureAlg,
   selectCanonicalReceiptDocument,
   verifyReceiptSignature,
 } from "./receipt-signature-verification.js";
@@ -68,6 +69,33 @@ test("badge list item has its own schema identity and verifies only its document
   assert.equal((await verify(item, fixture.jwk)).state, "verified");
   assert.equal(selectCanonicalReceiptDocument({ kind: "badge", listRow: item }), fixture.document);
   assert.equal((await verify({ ...item, schemaVersion: "averray.badge-list-item.v99" }, fixture.jwk)).state, "failed");
+});
+
+test("receipts missing signature.alg are rejected clearly", async () => {
+  const fixture = await signedFixture(runDocument());
+  const { alg: _alg, ...unsignedAlg } = fixture.document.signature;
+  const document = { ...fixture.document, signature: unsignedAlg };
+
+  assert.equal(Object.hasOwn(document.signature, "alg"), false);
+  assert.deepEqual(await verify(document, fixture.jwk), {
+    state: "failed",
+    error: "Receipt signature is missing the required algorithm identifier. Signed receipts must set alg to ES256.",
+  });
+  assert.equal(resolveReceiptSignatureAlg(undefined).ok, false);
+});
+
+test("unknown receipt signature algorithms are rejected clearly", async () => {
+  const fixture = await signedFixture(badgeDocument());
+  const document = {
+    ...fixture.document,
+    signature: { ...fixture.document.signature, alg: "ML-DSA-65" },
+  };
+
+  assert.deepEqual(await verify(document, fixture.jwk), {
+    state: "failed",
+    error: 'Unsupported receipt signature algorithm "ML-DSA-65". Averray currently verifies ES256; unknown algorithms are rejected.',
+  });
+  assert.equal(resolveReceiptSignatureAlg("secp256k1-eip191").ok, false);
 });
 
 test("protected signedAt mismatch is a failed alarm state", async () => {
