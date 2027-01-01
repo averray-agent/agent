@@ -287,8 +287,14 @@ export function createAuthMiddleware({
     const lastUsedAt = grant.lastUsedAt ? Date.parse(grant.lastUsedAt) : 0;
     if (Number.isFinite(lastUsedAt) && now().getTime() - lastUsedAt < 60_000) return;
     try {
+      if (typeof stateStore.touchCapabilityGrantLastUsedIfActive === "function") {
+        await stateStore.touchCapabilityGrantLastUsedIfActive(grant.id, now().toISOString());
+        return;
+      }
+      const current = await stateStore.getCapabilityGrant?.(grant.id);
+      if (!current || current.status !== "active") return;
       await stateStore.upsertCapabilityGrant({
-        ...grant,
+        ...current,
         lastUsedAt: now().toISOString()
       });
     } catch (error) {

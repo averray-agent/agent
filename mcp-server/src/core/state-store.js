@@ -1557,6 +1557,14 @@ export class MemoryStateStore {
     return record;
   }
 
+  async touchCapabilityGrantLastUsedIfActive(id, lastUsedAt) {
+    const current = this.capabilityGrants.get(String(id ?? ""));
+    if (!current || current.status !== "active") return current;
+    const next = { ...current, lastUsedAt };
+    this.capabilityGrants.set(String(id), next);
+    return next;
+  }
+
   async listCapabilityGrants({ subject, status, limit = 100, offset = 0 } = {}) {
     return listCapabilityGrantRecords(this.capabilityGrants.values(), { subject, status, limit, offset });
   }
@@ -3292,6 +3300,25 @@ export class RedisStateStore {
       );
     }
     return record;
+  }
+
+  async touchCapabilityGrantLastUsedIfActive(id, lastUsedAt) {
+    await this.connect();
+    const raw = await this.client.eval(
+      `local raw = redis.call('GET', KEYS[1])
+       if not raw then return false end
+       local record = cjson.decode(raw)
+       if record.status ~= 'active' then return raw end
+       record.lastUsedAt = ARGV[1]
+       local encoded = cjson.encode(record)
+       redis.call('SET', KEYS[1], encoded)
+       return encoded`,
+      {
+        keys: [this.key("capability-grant", String(id ?? ""))],
+        arguments: [String(lastUsedAt ?? "")]
+      }
+    );
+    return raw ? JSON.parse(raw) : undefined;
   }
 
   async listCapabilityGrants({ subject, status, limit = 100, offset = 0 } = {}) {

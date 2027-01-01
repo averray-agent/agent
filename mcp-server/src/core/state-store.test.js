@@ -39,6 +39,21 @@ test("createStateStore returns MemoryStateStore in dev without REDIS_URL", () =>
   assert.ok(store instanceof MemoryStateStore);
 });
 
+test("touchCapabilityGrantLastUsedIfActive does not revive a revoked grant", async () => {
+  const store = new MemoryStateStore();
+  await store.upsertCapabilityGrant({
+    id: "grant-touch",
+    subject: "0x1111111111111111111111111111111111111111",
+    status: "revoked",
+    capabilities: ["jobs:list"],
+    issuedAt: "2026-01-01T00:00:00.000Z"
+  });
+  const touched = await store.touchCapabilityGrantLastUsedIfActive("grant-touch", "2026-01-02T00:00:00.000Z");
+  assert.equal(touched.status, "revoked");
+  assert.equal((await store.getCapabilityGrant("grant-touch")).status, "revoked");
+  assert.equal((await store.getCapabilityGrant("grant-touch")).lastUsedAt, undefined);
+});
+
 test("journey telemetry is retained at a hard 250 events per wallet", async () => {
   const store = new MemoryStateStore();
   const wallet = "0x1111111111111111111111111111111111111111";

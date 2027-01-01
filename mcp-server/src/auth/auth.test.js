@@ -970,3 +970,62 @@ test("owner-issued service tokens are rejected after revoke, expiry, or hash mis
     (error) => error instanceof AuthenticationError && error.code === "service_token_invalid"
   );
 });
+
+test("lastUsedAt touch cannot undo an owner or admin revoke", async () => {
+  const subject = "0xffffffffffffffffffffffffffffffffffffffff";
+  const stateStore = new MemoryStateStore();
+  const authConfig = {
+    jwtBackend: "hmac",
+    secrets: [LONG_SECRET],
+    signingSecret: LONG_SECRET,
+    permissive: false,
+    strict: true
+  };
+  const { token } = signToken({
+    sub: subject,
+    roles: ["service"],
+    tokenKind: "service",
+    serviceToken: true,
+    ownerIssued: true,
+    capabilityGrantId: "grant-race"
+  }, {
+    secret: LONG_SECRET,
+    expiresInSeconds: 60
+  });
+  const activeGrant = {
+    id: "grant-race",
+    subject,
+    status: "active",
+    ownerIssued: true,
+    capabilities: ["jobs:claim", "jobs:list", "jobs:preflight", "jobs:submit"],
+    issuedAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    tokenExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+    tokenHash: hashServiceTokenSecret(token),
+    issuedBy: subject
+  };
+
+  for (const revokedBy of [subject, "0x1111111111111111111111111111111111111111"]) {
+    await stateStore.upsertCapabilityGrant(activeGrant);
+    const stale = await stateStore.getCapabilityGrant("grant-race");
+    await stateStore.upsertCapabilityGrant({
+      ...stale,
+      status: "revoked",
+      revokedAt: new Date().toISOString(),
+      revokedBy
+    });
+    await stateStore.touchCapabilityGrantLastUsedIfActive("grant-race", new Date().toISOString());
+    const afterTouch = await stateStore.getCapabilityGrant("grant-race");
+    assert.equal(afterTouch.status, "revoked");
+    assert.equal(afterTouch.revokedBy, revokedBy);
+
+    const middleware = createAuthMiddleware({ authConfig, stateStore, logger: silentLogger() });
+    await assert.rejects(
+      () => middleware(
+        { method: "GET", headers: { authorization: `Bearer ${token}` } },
+        new URL("http://localhost/jobs/preflight")
+      ),
+      (error) => error instanceof AuthenticationError && error.code === "service_token_revoked"
+    );
+  }
+});

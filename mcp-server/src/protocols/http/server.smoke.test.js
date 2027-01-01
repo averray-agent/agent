@@ -3104,6 +3104,8 @@ test("http smoke: owner-issued worker tokens stay wallet-scoped and keep claim l
       body: JSON.stringify({ label: "smoke-worker", ttlDays: 7 })
     });
     assert.equal(issuedResponse.status, 201);
+    assert.equal(issuedResponse.headers.get("cache-control"), "no-store");
+    assert.equal(issuedResponse.headers.get("pragma"), "no-cache");
     const issued = await issuedResponse.json();
     assert.equal(typeof issued.token, "string");
     assert.deepEqual(issued.capabilities, ["jobs:claim", "jobs:list", "jobs:preflight", "jobs:submit"]);
@@ -3217,6 +3219,8 @@ test("http smoke: owner-issued worker tokens stay wallet-scoped and keep claim l
       body: "{}"
     });
     assert.equal(rotated.status, 201);
+    assert.equal(rotated.headers.get("cache-control"), "no-store");
+    assert.equal(rotated.headers.get("pragma"), "no-cache");
     const rotatedBody = await rotated.json();
     const oldSession = await fetch(`${base}/jobs/preflight?jobId=owner-token-claim-smoke`, {
       headers: { authorization: `Bearer ${issued.token}` }

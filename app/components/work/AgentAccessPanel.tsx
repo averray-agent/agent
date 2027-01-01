@@ -62,6 +62,8 @@ export function AgentAccessPanel() {
   const [copied, setCopied] = useState(false);
   const [revokeTarget, setRevokeTarget] = useState<TokenRecord | null>(null);
   const [revoking, setRevoking] = useState(false);
+  const [rotateTarget, setRotateTarget] = useState<TokenRecord | null>(null);
+  const [rotating, setRotating] = useState(false);
 
   const tokens = listQuery.data?.items ?? [];
   const maxActive = listQuery.data?.maxActive ?? 3;
@@ -111,6 +113,34 @@ export function AgentAccessPanel() {
       setError(extractApiErrorMessage(err) ?? (err instanceof Error ? err.message : "Could not create the token."));
     } finally {
       setCreating(false);
+    }
+  }
+
+  async function confirmRotate() {
+    if (!rotateTarget) return;
+    setRotating(true);
+    setError(null);
+    setCopied(false);
+    try {
+      const rotated = await swrFetcher<IssuedTokenResponse>([
+        `/account/service-tokens/${encodeURIComponent(rotateTarget.id)}/rotate`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({})
+        }
+      ]);
+      if (!rotated.token) {
+        throw new Error("The server did not return a token secret.");
+      }
+      setIssuedToken(rotated.token);
+      setIssuedTokenId(rotated.tokenRecord?.id ?? null);
+      setRotateTarget(null);
+      await listQuery.mutate();
+    } catch (err) {
+      setError(extractApiErrorMessage(err) ?? "Could not rotate the token.");
+    } finally {
+      setRotating(false);
     }
   }
 
@@ -297,15 +327,40 @@ export function AgentAccessPanel() {
                   <p className="text-xs text-[var(--muted)]">{token.capabilities.join(", ")}</p>
                 </div>
                 {token.status === "active" ? (
-                  <Button type="button" variant="destructive" onClick={() => setRevokeTarget(token)}>
-                    Revoke
-                  </Button>
+                  <div className="flex gap-2">
+                    <Button type="button" variant="secondary" onClick={() => setRotateTarget(token)}>
+                      Rotate
+                    </Button>
+                    <Button type="button" variant="destructive" onClick={() => setRevokeTarget(token)}>
+                      Revoke
+                    </Button>
+                  </div>
                 ) : null}
               </li>
             ))}
           </ul>
         </CardContent>
       </Card>
+
+      <Dialog open={Boolean(rotateTarget)} onOpenChange={(open) => { if (!open) setRotateTarget(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Rotate this worker token?</DialogTitle>
+            <DialogDescription>
+              Rotating {rotateTarget?.label || rotateTarget?.id} issues a new secret and immediately
+              invalidates the current one. Copy the new token when it appears; you will not see it again.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button type="button" variant="secondary" onClick={() => setRotateTarget(null)}>
+              Cancel
+            </Button>
+            <Button type="button" disabled={rotating} onClick={() => void confirmRotate()}>
+              {rotating ? "Rotating…" : "Rotate token"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={Boolean(revokeTarget)} onOpenChange={(open) => { if (!open) setRevokeTarget(null); }}>
         <DialogContent>

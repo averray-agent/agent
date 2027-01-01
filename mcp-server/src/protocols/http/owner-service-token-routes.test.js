@@ -56,9 +56,10 @@ function makeHarness(overrides = {}) {
       ownerServiceTokenRotate: { limit: 10, windowSeconds: 3600 }
     },
     readJsonBody: async () => overrides.payload ?? {},
-    respond: (res, statusCode, body) => {
+    respond: (res, statusCode, body, headers = {}) => {
       res.statusCode = statusCode;
       res.body = body;
+      res.headers = headers;
     },
     signTokenFromConfigImpl: async (claims, options) => {
       calls.push(["sign", { claims, options }]);
@@ -69,8 +70,11 @@ function makeHarness(overrides = {}) {
       };
     },
     stateStore: {
-      listCapabilityGrants: async ({ subject } = {}) => {
-        return [...store.values()].filter((grant) => !subject || grant.subject === subject);
+      listCapabilityGrants: async ({ subject, limit = 100, offset = 0 } = {}) => {
+        const matched = [...store.values()]
+          .filter((grant) => !subject || grant.subject === subject)
+          .sort((left, right) => String(right.issuedAt ?? "").localeCompare(String(left.issuedAt ?? "")));
+        return matched.slice(offset, offset + limit);
       },
       getCapabilityGrant: async (id) => store.get(id),
       upsertCapabilityGrant: async (grant) => {
@@ -111,6 +115,8 @@ test("POST /account/service-tokens issues a hashed one-time secret for the sessi
   assert.equal(JSON.stringify(event).includes(response.body.token), false);
   assert.equal(event.data.actorWallet, OWNER);
   assert.equal(event.data.tokenId, stored.id);
+  assert.equal(response.headers["cache-control"], "no-store");
+  assert.equal(response.headers.pragma, "no-cache");
 });
 
 test("POST /account/service-tokens rejects issuing for another wallet", async () => {
@@ -200,6 +206,8 @@ test("rotate returns a new secret and revoke isolates to the owner", async () =>
   const tokenId = issued.response.body.tokenRecord.id;
   const rotated = await callRoute(route, "POST", `/account/service-tokens/${tokenId}/rotate`);
   assert.equal(rotated.response.statusCode, 201);
+  assert.equal(rotated.response.headers["cache-control"], "no-store");
+  assert.equal(rotated.response.headers.pragma, "no-cache");
   assert.notEqual(rotated.response.body.token, issued.response.body.token);
   assert.equal(store.get(tokenId).status, "revoked");
   const revoked = await callRoute(route, "POST", `/account/service-tokens/${rotated.response.body.tokenRecord.id}/revoke`);
@@ -212,4 +220,84 @@ test("issue and rotate endpoints are rate-limited", async () => {
     () => callRoute(route, "POST", "/account/service-tokens"),
     (error) => error instanceof RateLimitError
   );
+});
+
+test("list and cap scan more than 200 grants for the wallet", async () => {
+  const grants = [];
+  grants.push({
+    id: "grant-old-active",
+    subject: OWNER,
+    capabilities: ["jobs:list", "jobs:preflight", "jobs:claim", "jobs:submit"],
+    issuedAt: "2026-01-01T00:00:00.000Z",
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    tokenExpiresAt: "2099-01-01T00:00:00.000Z",
+    status: "active",
+    ownerIssued: true
+  });
+  for (let index = 0; index < 200; index += 1) {
+    grants.push({
+      id: `grant-revoked-${index}`,
+      subject: OWNER,
+      capabilities: ["jobs:list"],
+      issuedAt: `2026-06-01T00:00:${String(index).padStart(2, "0")}.000Z`,
+      status: "revoked",
+      ownerIssued: true
+    });
+  }
+  const { route } = makeHarness({ grants, payload: {}, config: { maxActive: 1, defaultTtlSeconds: 604800, maxTtlSeconds: 2592000 } });
+  const listed = await callRoute(route, "GET", "/account/service-tokens");
+  assert.equal(listed.response.body.items.some((item) => item.id === "grant-old-active"), true);
+  await assert.rejects(
+    () => callRoute(route, "POST", "/account/service-tokens"),
+    (error) => error instanceof ConflictError && error.code === "owner_service_token_cap_reached"
+  );
+});
+
+test("rotate rejects stored capabilities outside the owner allowlist", async () => {
+  const { route } = makeHarness({
+    grants: [{
+      id: "grant-bad-caps",
+      subject: OWNER,
+      capabilities: ["jobs:list", "account:read"],
+      issuedAt: "2026-05-01T00:00:00.000Z",
+      status: "active",
+      ownerIssued: true
+    }]
+  });
+  await assert.rejects(
+    () => callRoute(route, "POST", "/account/service-tokens/grant-bad-caps/rotate"),
+    (error) => error instanceof ValidationError
+  );
+});
+
+test("concurrent issue requests cannot exceed the active-token cap", async () => {
+  const { route, store } = makeHarness({
+    payload: {},
+    config: { maxActive: 1, defaultTtlSeconds: 604800, maxTtlSeconds: 2592000 }
+  });
+  const results = await Promise.allSettled([
+    callRoute(route, "POST", "/account/service-tokens"),
+    callRoute(route, "POST", "/account/service-tokens")
+  ]);
+  const fulfilled = results.filter((result) => result.status === "fulfilled");
+  const rejected = results.filter((result) => result.status === "rejected");
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0].reason.code, "owner_service_token_cap_reached");
+  assert.equal([...store.values()].filter((grant) => grant.status === "active").length, 1);
+});
+
+test("concurrent rotate requests leave only one live secret", async () => {
+  const { route, store } = makeHarness({ payload: { label: "rotate-race" } });
+  const issued = await callRoute(route, "POST", "/account/service-tokens");
+  const tokenId = issued.response.body.tokenRecord.id;
+  const results = await Promise.allSettled([
+    callRoute(route, "POST", `/account/service-tokens/${tokenId}/rotate`),
+    callRoute(route, "POST", `/account/service-tokens/${tokenId}/rotate`)
+  ]);
+  const fulfilled = results.filter((result) => result.status === "fulfilled" && result.value.response.statusCode === 201);
+  assert.equal(fulfilled.length, 1);
+  const live = [...store.values()].filter((grant) => grant.status === "active" && grant.ownerIssued);
+  assert.equal(live.length, 1);
+  assert.equal(store.get(tokenId).status, "revoked");
 });
