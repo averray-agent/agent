@@ -115,3 +115,31 @@ function assertPlaybookToolsResolve(contents, servedToolNames) {
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
+
+test("onboarding lists the served wallet modes, statuses and native action boundaries", async () => {
+  const doc = await readFile(new URL("docs/AGENT_WALLET_ONBOARDING.md", REPO_ROOT), "utf8");
+  const { walletModes, actionRequirements } = buildDiscoveryManifest().onboarding;
+  const rows = [...doc.matchAll(/^\| `([^`]+)` \| `([^`]+)` \|/gmu)];
+  assert.deepEqual(rows.map(([, id, status]) => [id, status]).sort(),
+    walletModes.map(({ id, status }) => [id, status]).sort());
+  const [supported, excluded] = doc.split("Native sign-in does not cover");
+  for (const action of actionRequirements) {
+    if (!action.walletModes) continue;
+    const native = action.walletModes.includes("substrate-native");
+    assert.ok((native ? supported : excluded).includes(`\`${action.path}\``), action.path);
+  }
+});
+
+test("playbooks distinguish admin grants from self-service wallet login", async () => {
+  for (const [id, text] of await readPlaybooks()) {
+    const prose = text.replace(/\s+/gu, " ");
+    assert.match(prose, /no self-service API key/u);
+    assert.match(prose, /An Averray admin can issue a \[scoped service token\]\(\.\.\/\.\.\/docs\/SERVICE_TOKENS\.md\)/u);
+    if (id === "worker") {
+      assert.match(prose, /Workers sign in with their own wallet/u);
+      assert.match(prose, /no username or hosted worker account/u);
+    } else {
+      assert.match(prose, /service tokens cannot be used for posting/u);
+    }
+  }
+});
