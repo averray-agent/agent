@@ -117,24 +117,45 @@ const ISO_RETRY_AFTER = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]
 export const CLAIM_RETRY_MISSING_MESSAGE = "A retry time is not available yet. Check back later.";
 export const CLAIM_RETRY_STALE_RECHECK_MS = 60_000;
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+export function ceilRetryMinute(at) {
+  const ms = new Date(at).getTime();
+  if (!Number.isFinite(ms)) return null;
+  const rem = ((ms % 60_000) + 60_000) % 60_000;
+  return rem === 0 ? ms : ms + (60_000 - rem);
+}
+
+function localYmd(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function formatDay(date, utc = false) {
+  const day = utc ? date.getUTCDate() : date.getDate();
+  const month = MONTHS[utc ? date.getUTCMonth() : date.getMonth()];
+  const year = utc ? date.getUTCFullYear() : date.getFullYear();
+  return `${day} ${month} ${year}`;
+}
+
 export function formatUtcHm(at) {
-  const date = new Date(at);
-  if (!Number.isFinite(date.getTime())) return null;
+  const rounded = ceilRetryMinute(at);
+  if (rounded == null) return null;
+  const date = new Date(rounded);
   return `${String(date.getUTCHours()).padStart(2, "0")}:${String(date.getUTCMinutes()).padStart(2, "0")}`;
 }
 
 export function formatLocalClaimTime(at, nowMs = Date.now()) {
-  const date = new Date(at);
-  if (!Number.isFinite(date.getTime())) return null;
+  const rounded = ceilRetryMinute(at);
+  if (rounded == null) return null;
+  const date = new Date(rounded);
   const time = date.toLocaleTimeString(undefined, {
     hour: "2-digit",
     minute: "2-digit",
     hourCycle: "h23"
   });
-  const sameDay = date.toLocaleDateString(undefined) === new Date(nowMs).toLocaleDateString(undefined);
-  if (sameDay) return time;
-  const day = date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
-  return `${day}, ${time}`;
+  const showDate = localYmd(date) !== localYmd(new Date(nowMs))
+    || localYmd(date) !== date.toISOString().slice(0, 10);
+  return showDate ? `${formatDay(date)}, ${time}` : time;
 }
 
 export function relativeRetryHint(at, nowMs = Date.now()) {
@@ -154,9 +175,14 @@ export function relativeRetryHint(at, nowMs = Date.now()) {
 }
 
 export function formatClaimRetryAt(at, nowMs = Date.now()) {
+  const rounded = ceilRetryMinute(at);
   const local = formatLocalClaimTime(at, nowMs);
-  const utc = formatUtcHm(at);
-  if (!local || !utc) return CLAIM_RETRY_MISSING_MESSAGE;
+  const utcHm = formatUtcHm(at);
+  if (rounded == null || !local || !utcHm) return CLAIM_RETRY_MISSING_MESSAGE;
+  const date = new Date(rounded);
+  const utc = localYmd(date) !== date.toISOString().slice(0, 10)
+    ? `${formatDay(date, true)}, ${utcHm}`
+    : utcHm;
   const relative = relativeRetryHint(at, nowMs);
   return `You can claim again at ${local} (${utc} UTC)${relative ? ` — ${relative}` : ""}.`;
 }

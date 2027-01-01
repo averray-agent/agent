@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 import {
   CLAIM_RETRY_MISSING_MESSAGE,
@@ -9,6 +11,7 @@ import {
   claimRetry,
   claimRetryRefreshDelayMs,
   filterHumanWorkListings,
+  ceilRetryMinute,
   formatClaimRetryAt,
   formatLocalClaimTime,
   formatUtcHm,
@@ -259,6 +262,64 @@ test("retry refresh delay waits until retryAfter, then backs off instead of poll
   assert.equal(claimRetryRefreshDelayMs(at, at), 0);
   assert.equal(claimRetryRefreshDelayMs(at, at + 1_000, true), CLAIM_RETRY_STALE_RECHECK_MS);
   assert.equal(claimRetryRefreshDelayMs(null, retryNow), null);
+});
+
+test("retry display rounds seconds up to the next minute and leaves exact minutes unchanged", () => {
+  const exact = Date.parse("2027-01-02T17:30:00.000Z");
+  const late = Date.parse("2027-01-02T17:30:58.000Z");
+  assert.equal(ceilRetryMinute(exact), exact);
+  assert.equal(ceilRetryMinute(late), Date.parse("2027-01-02T17:31:00.000Z"));
+  assert.equal(formatUtcHm(exact), "17:30");
+  assert.equal(formatUtcHm(late), "17:31");
+  assert.match(formatClaimRetryAt(exact, retryNow), /\(17:30 UTC\)/u);
+  assert.match(formatClaimRetryAt(late, retryNow), /\(17:31 UTC\)/u);
+  assert.doesNotMatch(formatClaimRetryAt(late, retryNow), /\(17:30 UTC\)/u);
+  const retry = claimRetry({
+    error: { body: { error: newcomerReason, details: { retryAfter: "2027-01-02T17:30:58.000Z" } } },
+    nowMs: retryNow
+  });
+  assert.equal(retry.at, late);
+  assert.equal(claimRetryRefreshDelayMs(retry.at, retryNow), late - retryNow);
+});
+
+test("retry copy shows both dates when the UTC day differs from the local day", () => {
+  const at = Date.parse("2027-01-01T19:00:00.000Z");
+  const nowMs = Date.parse("2027-01-01T12:00:00.000Z");
+  const local = new Date(at);
+  const localDate = `${local.getFullYear()}-${String(local.getMonth() + 1).padStart(2, "0")}-${String(local.getDate()).padStart(2, "0")}`;
+  const message = formatClaimRetryAt(at, nowMs);
+  if (localDate !== "2027-01-01") {
+    assert.match(message, /You can claim again at \d{1,2} Jan 2027, \d{2}:\d{2} \(1 Jan 2027, 19:00 UTC\)/u);
+    assert.match(formatLocalClaimTime(at, nowMs), /^\d{1,2} Jan 2027, /u);
+  } else {
+    assert.match(message, /\(19:00 UTC\)/u);
+    assert.doesNotMatch(message, /1 Jan 2027, 19:00 UTC/u);
+  }
+});
+
+test("cross-date retry copy is unambiguous in UTC, IST, and US Pacific", () => {
+  const helper = fileURLToPath(new URL("./human-work.js", import.meta.url));
+  const cases = [
+    ["UTC", "You can claim again at 19:00 (19:00 UTC)"],
+    ["Asia/Kolkata", "You can claim again at 2 Jan 2027, 00:30 (1 Jan 2027, 19:00 UTC)"],
+    ["America/Los_Angeles", "You can claim again at 11:00 (19:00 UTC)"]
+  ];
+  for (const [tz, expected] of cases) {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import { formatClaimRetryAt } from ${JSON.stringify(helper)};
+      process.stdout.write(formatClaimRetryAt(Date.parse("2027-01-01T19:00:00.000Z"), Date.parse("2027-01-01T12:00:00.000Z")));
+    `], { encoding: "utf8", env: { ...process.env, TZ: tz } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.startsWith(expected), true, `${tz}: ${result.stdout}`);
+  }
+});
+
+test("retry copy shows the local date when the retry is not today", () => {
+  const at = Date.parse("2027-01-02T06:00:00.000Z");
+  const nowMs = Date.parse("2027-01-01T12:00:00.000Z");
+  const local = formatLocalClaimTime(at, nowMs);
+  assert.match(local, /^\d{1,2} Jan 2027, \d{2}:\d{2}$/u);
+  assert.match(formatClaimRetryAt(at, nowMs), new RegExp(`You can claim again at ${local.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}`));
 });
 
 test("buildClaimTerms carries the preflight retry onto the claim panel", () => {

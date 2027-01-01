@@ -146,9 +146,8 @@ test("budget refusals render local time with zone then UTC, selecting the later 
       }
     }), { jobId: job.id }));
     const at = Date.parse(expected);
-    const local = work.formatLocalClaimTime(at);
-    const utc = work.formatUtcHm(at);
-    assert.ok(html.includes(`You can claim again at ${local} (${utc} UTC)`));
+    const absolute = work.formatClaimRetryAt(at).split(" — ")[0];
+    assert.ok(html.includes(absolute));
     assert.doesNotMatch(html, /Invalid Date/u);
   }
 });
