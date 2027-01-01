@@ -208,6 +208,7 @@ export const HTTP_METRIC_PATHS = Object.freeze([
     "/account/deallocate",
     "/account/fund",
     "/account/position",
+    "/account/service-tokens",
     "/account/deposit/transactions",
     "/account/withdraw/transactions",
     "/account/repay",
@@ -257,6 +258,12 @@ export function metricPathLabel(pathname) {
   if (pathname.startsWith("/badges/") && pathname.endsWith("/run")) return "/badges/:sessionId/run";
   if (pathname.startsWith("/badges/")) return "/badges/:sessionId";
   if (/^\/jobs\/[^/]+\/estimate$/u.test(pathname)) return "/jobs/:id/estimate";
+  if (pathname.startsWith("/account/service-tokens/") && pathname.endsWith("/rotate")) {
+    return "/account/service-tokens/:id/rotate";
+  }
+  if (pathname.startsWith("/account/service-tokens/") && pathname.endsWith("/revoke")) {
+    return "/account/service-tokens/:id/revoke";
+  }
   if (pathname.startsWith("/agents/")) return "/agents/:wallet";
   if (pathname.startsWith("/shares/")) return "/shares/:token";
   return "other";

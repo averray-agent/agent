@@ -124,6 +124,12 @@ export const UNMAPPED_BY_DESIGN = Object.freeze({
       ["POST", "/account/idle-allocation/consent"],
       ["POST", "/account/idle-allocation/revoke"]
     ]),
+    ...unmappedRoutes("wallet-owner self-service for restricted worker tokens; issuance stays in the signed-in app, not an MCP tool", [
+      ["GET", "/account/service-tokens"],
+      ["POST", "/account/service-tokens"],
+      ["POST", "/account/service-tokens/:id/rotate"],
+      ["POST", "/account/service-tokens/:id/revoke"]
+    ]),
     ...unmappedRoutes("read-only HTTP surface with no MCP twin of its own; reading it moves nothing", [
       ["GET", "/account/borrow-capacity"],
       ["GET", "/disputes"],

@@ -114,6 +114,10 @@ const ROLE_CAPABILITIES = {
 export const ROUTE_CAPABILITY_RULES = [
   { method: "GET", path: "/account", capabilities: ["account:read"] },
   { method: "GET", path: "/account/position", capabilities: ["account:read"] },
+  { method: "GET", path: "/account/service-tokens", capabilities: ["account:read"] },
+  { method: "POST", path: "/account/service-tokens", capabilities: ["account:read"] },
+  { method: "POST", path: "/account/service-tokens/:id/rotate", capabilities: ["account:read"] },
+  { method: "POST", path: "/account/service-tokens/:id/revoke", capabilities: ["account:read"] },
   { method: "GET", path: "/me", capabilities: ["account:read", "reputation:read"] },
   { method: "GET", path: "/agents/consent", capabilities: ["account:read"] },
   { method: "POST", path: "/agents/consent", capabilities: ["account:read"] },

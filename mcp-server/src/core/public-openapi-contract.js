@@ -25,6 +25,7 @@ export const OPENAPI_INVENTORY_EXCLUSIONS = Object.freeze({
   "/account/borrow": "Capability-gated treasury mutation, outside this contract.",
   "/account/repay": "Capability-gated treasury mutation, outside this contract.",
   "/account/fund": "Privileged funding path; the public door returns self-deposit templates.",
+  "/account/service-tokens": "Owner-issued worker service tokens; managed from a SIWE wallet session, not the public buyer contract.",
   "/payments/send": "Retired surface; the public withdrawal-template door is documented.",
   "/auth/session": "Privileged session creation; worker sessions use /auth/nonce and /auth/verify.",
   "/session/timeline": "Authenticated operational session timeline; /session exposes the worker state.",

@@ -3071,6 +3071,184 @@ test("http smoke: newcomer exhaustion is a private 409 and admin reports aggrega
   });
 });
 
+test("http smoke: owner-issued worker tokens stay wallet-scoped and keep claim limits", SMOKE_TEST_OPTIONS, async () => {
+  const port = 19_000 + Math.floor(Math.random() * 1_000);
+  const child = await startServer(port, {
+    LOG_LEVEL: "debug",
+    WORKER_CATALOGUE_NEWCOMER_DAILY_BUDGET_RAW: "159000",
+    RATE_LIMIT_OWNER_SERVICE_TOKEN_ISSUE_LIMIT: "3",
+    RATE_LIMIT_OWNER_SERVICE_TOKEN_ISSUE_WINDOW_SECONDS: "3600",
+    OWNER_SERVICE_TOKEN_MAX_ACTIVE: "3"
+  });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const ownerHeaders = {
+      authorization: `Bearer ${issueToken(STRANGER_WALLET)}`,
+      "content-type": "application/json"
+    };
+    const otherHeaders = {
+      authorization: `Bearer ${issueToken(VERIFIER_WALLET, { roles: ["verifier"] })}`,
+      "content-type": "application/json"
+    };
+
+    const foreign = await fetch(`${base}/account/service-tokens`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ subject: VERIFIER_WALLET })
+    });
+    assert.equal(foreign.status, 400);
+
+    const issuedResponse = await fetch(`${base}/account/service-tokens`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ label: "smoke-worker", ttlDays: 7 })
+    });
+    assert.equal(issuedResponse.status, 201);
+    const issued = await issuedResponse.json();
+    assert.equal(typeof issued.token, "string");
+    assert.deepEqual(issued.capabilities, ["jobs:claim", "jobs:list", "jobs:preflight", "jobs:submit"]);
+    const ttlMs = Date.parse(issued.expiresAt) - Date.now();
+    assert.ok(ttlMs > 6 * 24 * 60 * 60 * 1000 && ttlMs <= 7 * 24 * 60 * 60 * 1000 + 5_000);
+
+    const listed = await fetch(`${base}/account/service-tokens`, { headers: ownerHeaders });
+    assert.equal(listed.status, 200);
+    const listedBody = await listed.json();
+    assert.equal(listedBody.items.length, 1);
+    assert.equal(listedBody.items[0].id, issued.tokenRecord.id);
+    assert.equal(JSON.stringify(listedBody).includes(issued.token), false);
+
+    const isolated = await fetch(`${base}/account/service-tokens`, { headers: otherHeaders });
+    assert.equal(isolated.status, 200);
+    assert.deepEqual((await isolated.json()).items, []);
+
+    const stolenRotate = await fetch(`${base}/account/service-tokens/${issued.tokenRecord.id}/rotate`, {
+      method: "POST",
+      headers: otherHeaders,
+      body: "{}"
+    });
+    assert.equal(stolenRotate.status, 400);
+
+    const serviceManage = await fetch(`${base}/account/service-tokens`, {
+      headers: { authorization: `Bearer ${issued.token}` }
+    });
+    assert.equal(serviceManage.status, 403);
+
+    const session = await fetch(`${base}/auth/session`, {
+      headers: { authorization: `Bearer ${issued.token}` }
+    });
+    assert.equal(session.status, 200);
+    const sessionBody = await session.json();
+    assert.equal(sessionBody.serviceToken, true);
+    assert.deepEqual(sessionBody.capabilities, ["jobs:claim", "jobs:list", "jobs:preflight", "jobs:submit"]);
+
+    const account = await fetch(`${base}/account`, {
+      headers: { authorization: `Bearer ${issued.token}` }
+    });
+    assert.equal(account.status, 403);
+
+    const admin = {
+      authorization: `Bearer ${issueToken(ADMIN_WALLET, { roles: ["admin"] })}`,
+      "content-type": "application/json"
+    };
+    const created = await fetch(`${base}/admin/jobs`, {
+      method: "POST",
+      headers: admin,
+      body: JSON.stringify({
+        id: "owner-token-claim-smoke",
+        category: "coding",
+        tier: "starter",
+        lane: "benchmark-showcase",
+        rewardAsset: "USDC",
+        rewardAmount: 0.1,
+        onboardingWaiverEligible: true,
+        verifierMode: "benchmark",
+        verifierTerms: ["complete"],
+        verifierMinimumMatches: 1
+      })
+    });
+    assert.ok(created.ok, await created.text());
+
+    const preflight = await fetch(`${base}/jobs/preflight?jobId=owner-token-claim-smoke`, {
+      headers: { authorization: `Bearer ${issued.token}` }
+    });
+    assert.equal(preflight.status, 200);
+
+    const firstClaim = await fetch(`${base}/jobs/claim?jobId=owner-token-claim-smoke&idempotencyKey=owner-token-claim-1`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${issued.token}` }
+    });
+    assert.equal(firstClaim.status, 200, await firstClaim.clone().text());
+
+    const secondJob = await fetch(`${base}/admin/jobs`, {
+      method: "POST",
+      headers: admin,
+      body: JSON.stringify({
+        id: "owner-token-claim-smoke-2",
+        category: "coding",
+        tier: "starter",
+        lane: "benchmark-showcase",
+        rewardAsset: "USDC",
+        rewardAmount: 0.1,
+        onboardingWaiverEligible: true,
+        verifierMode: "benchmark",
+        verifierTerms: ["complete"],
+        verifierMinimumMatches: 1
+      })
+    });
+    assert.ok(secondJob.ok, await secondJob.text());
+    const exhausted = await fetch(`${base}/jobs/claim?jobId=owner-token-claim-smoke-2&idempotencyKey=owner-token-claim-2`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${issued.token}` }
+    });
+    const exhaustedBody = await exhausted.json();
+    assert.equal(exhausted.status, 409, JSON.stringify(exhaustedBody));
+    assert.equal(exhaustedBody.error, "catalogue_newcomer_budget_exhausted");
+
+    const overTtl = await fetch(`${base}/account/service-tokens`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ ttlDays: 31 })
+    });
+    assert.equal(overTtl.status, 400);
+
+    const rotated = await fetch(`${base}/account/service-tokens/${issued.tokenRecord.id}/rotate`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: "{}"
+    });
+    assert.equal(rotated.status, 201);
+    const rotatedBody = await rotated.json();
+    const oldSession = await fetch(`${base}/jobs/preflight?jobId=owner-token-claim-smoke`, {
+      headers: { authorization: `Bearer ${issued.token}` }
+    });
+    assert.equal(oldSession.status, 401);
+
+    const revoke = await fetch(`${base}/account/service-tokens/${rotatedBody.tokenRecord.id}/revoke`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ note: "smoke complete" })
+    });
+    assert.equal(revoke.status, 200);
+    const revokedUse = await fetch(`${base}/auth/session`, {
+      headers: { authorization: `Bearer ${rotatedBody.token}` }
+    });
+    assert.equal(revokedUse.status, 401);
+
+    const limited = await fetch(`${base}/account/service-tokens`, {
+      method: "POST",
+      headers: ownerHeaders,
+      body: JSON.stringify({ label: "second" })
+    });
+    assert.equal(limited.status, 429);
+
+    const logs = child.readStdout() + child.readStderr();
+    assert.equal(logs.includes(issued.token), false);
+    assert.equal(logs.includes(rotatedBody.token), false);
+  } finally {
+    await stop(child);
+  }
+});
+
 test("http smoke: reject-upstream-gone requires admin even for preview", SMOKE_TEST_OPTIONS, async () => {
   await runWithServer(async (base) => {
     for (const [token, status] of [

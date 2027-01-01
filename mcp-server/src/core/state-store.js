@@ -5,6 +5,7 @@ import {
   cloneJsonRecord,
   filterCapabilityGrantRecords,
   filterFinalFundedJobRecords,
+  canonicalCapabilityGrantSubjectKey,
   listCapabilityGrantRecords,
   listFundedJobRecords,
   listL3PostingRefusalRecords,
@@ -3286,7 +3287,7 @@ export class RedisStateStore {
     });
     if (record?.subject) {
       await this.client.zAdd(
-        this.key("capability-grants-by-subject", String(record.subject).toLowerCase()),
+        this.key("capability-grants-by-subject", canonicalCapabilityGrantSubjectKey(record.subject)),
         { score: timestampScore(record?.issuedAt ?? ""), value: id }
       );
     }
@@ -3297,7 +3298,7 @@ export class RedisStateStore {
     await this.connect();
     const { start, stop } = redisRangeFromLimitOffset(limit, offset);
     const indexKey = subject
-      ? this.key("capability-grants-by-subject", String(subject).toLowerCase())
+      ? this.key("capability-grants-by-subject", canonicalCapabilityGrantSubjectKey(subject))
       : this.key("capability-grants", "all");
     const ids = await this.client.zRange(indexKey, start, stop, { REV: true });
     const records = await Promise.all(ids.map((id) => this.getCapabilityGrant(id)));

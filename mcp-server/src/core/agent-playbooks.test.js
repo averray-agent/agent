@@ -133,12 +133,14 @@ test("onboarding lists the served wallet modes, statuses and native action bound
 test("playbooks distinguish admin grants from self-service wallet login", async () => {
   for (const [id, text] of await readPlaybooks()) {
     const prose = text.replace(/\s+/gu, " ");
-    assert.match(prose, /no self-service API key/u);
-    assert.match(prose, /An Averray admin can issue a \[scoped service token\]\(\.\.\/\.\.\/docs\/SERVICE_TOKENS\.md\)/u);
     if (id === "worker") {
       assert.match(prose, /Workers sign in with their own wallet/u);
       assert.match(prose, /no username or hosted worker account/u);
+      assert.match(prose, /wallet owner can issue a restricted \[scoped service token\]\(\.\.\/\.\.\/docs\/SERVICE_TOKENS\.md\)/u);
+      assert.match(prose, /An Averray admin can also issue a scoped service token/u);
     } else {
+      assert.match(prose, /no self-service API key/u);
+      assert.match(prose, /An Averray admin can issue a \[scoped service token\]\(\.\.\/\.\.\/docs\/SERVICE_TOKENS\.md\)/u);
       assert.match(prose, /service tokens cannot be used for posting/u);
     }
   }

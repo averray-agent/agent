@@ -19,6 +19,8 @@ import {
   schemaRefToJobSchemaPath
 } from "../../core/job-schema-registry.js";
 import { createAdminCapabilityRoutes } from "./admin-capability-routes.js";
+import { createOwnerServiceTokenRoutes } from "./owner-service-token-routes.js";
+import { loadOwnerServiceTokenConfig } from "../../core/owner-service-tokens.js";
 import { createAdminCreditRoutes } from "./admin-credit-routes.js";
 import { createAdminGithubRoutes } from "./admin-github-routes.js";
 import { createAdminMaintainerCooldownRoutes } from "./admin-maintainer-cooldown-routes.js";
@@ -605,6 +607,18 @@ const handleAdminCapabilityRoute = createAdminCapabilityRoutes({
   respond,
   stateStore,
   storeIdempotentMutationReceipt,
+});
+
+const handleOwnerServiceTokenRoute = createOwnerServiceTokenRoutes({
+  authConfig,
+  authMiddleware,
+  enforceLimit,
+  eventBus,
+  ownerServiceTokenConfig: loadOwnerServiceTokenConfig(),
+  rateLimitConfig,
+  readJsonBody,
+  respond,
+  stateStore
 });
 
 const handleAdminGithubRoute = createAdminGithubRoutes({
@@ -1278,6 +1292,10 @@ const server = createServer(async (request, response) => {
     }
 
     if (await handleAccountRoute({ request, response, url, pathname })) {
+      return;
+    }
+
+    if (await handleOwnerServiceTokenRoute({ request, response, url, pathname })) {
       return;
     }
 

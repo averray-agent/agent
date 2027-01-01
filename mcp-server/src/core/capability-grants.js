@@ -1,5 +1,6 @@
 import { keccak256, toUtf8Bytes } from "ethers";
 import { ValidationError } from "./errors.js";
+import { parseWalletIdentity } from "./wallet-identity.js";
 
 /**
  * Capability grants — operator-issued, scoped delegations of
@@ -42,12 +43,44 @@ export function grantIdForRecord({ subject, scope, issuedAt, nonce }) {
   return `grant-${keccak256(toUtf8Bytes(String(seed))).slice(2, 14)}`;
 }
 
-function normalizeWallet(value) {
+function normalizeWallet(value, { allowSs58 = false, label = "subject" } = {}) {
   const trimmed = String(value ?? "").trim();
-  if (!/^0x[a-fA-F0-9]{40}$/u.test(trimmed)) {
-    throw new ValidationError("subject must be a 0x-prefixed 40-character wallet address.");
+  if (/^0x[a-fA-F0-9]{40}$/u.test(trimmed)) {
+    return trimmed.toLowerCase();
   }
-  return trimmed.toLowerCase();
+  if (allowSs58) {
+    try {
+      const identity = parseWalletIdentity(trimmed);
+      if (identity.source === "ss58") return identity.ss58;
+    } catch {
+      // Fall through to the shared validation error.
+    }
+  }
+  throw new ValidationError(
+    allowSs58
+      ? `${label} must be a 0x-prefixed 40-character wallet address or a valid SS58 identity.`
+      : `${label} must be a 0x-prefixed 40-character wallet address.`
+  );
+}
+
+export function canonicalGrantSubjectKey(subject) {
+  const trimmed = String(subject ?? "").trim();
+  if (!trimmed) return "";
+  if (/^0x[a-fA-F0-9]+$/u.test(trimmed)) return trimmed.toLowerCase();
+  return trimmed;
+}
+
+export function grantSubjectsMatch(left, right) {
+  try {
+    const a = parseWalletIdentity(String(left ?? "").trim());
+    const b = parseWalletIdentity(String(right ?? "").trim());
+    if (a.source !== b.source) return false;
+    if (a.source === "ss58") return a.ss58 === b.ss58;
+    return a.h160 === b.h160;
+  } catch {
+    return canonicalGrantSubjectKey(left) === canonicalGrantSubjectKey(right)
+      && canonicalGrantSubjectKey(left) !== "";
+  }
 }
 
 function normalizeCapabilityList(value, { knownCapabilities, label = "capabilities" } = {}) {
@@ -115,14 +148,21 @@ function normalizeExpiresAt(value, { issuedAt }) {
  * subject + capability subset + optional expiry, fills in issuedAt
  * and a stable id. Throws `ValidationError` on any malformed field.
  */
-export function buildCapabilityGrant(input = {}, { knownCapabilities, issuerWallet, now = () => new Date() } = {}) {
-  const subject = normalizeWallet(input.subject);
+export function buildCapabilityGrant(input = {}, {
+  knownCapabilities,
+  issuerWallet,
+  now = () => new Date(),
+  allowSs58Subjects = false
+} = {}) {
+  const subject = normalizeWallet(input.subject, { allowSs58: allowSs58Subjects, label: "subject" });
   const capabilities = normalizeCapabilityList(input.capabilities, { knownCapabilities });
   const scope = normalizeOptionalString(input.scope, "scope", { maxLength: 60 });
   const note = normalizeOptionalString(input.note, "note", { maxLength: 500 });
   const issuedAt = normalizeIssuedAt(input.issuedAt ?? now().toISOString());
   const expiresAt = normalizeExpiresAt(input.expiresAt, { issuedAt });
-  const issuedBy = issuerWallet ? normalizeWallet(issuerWallet) : normalizeWallet(input.issuedBy);
+  const issuedBy = issuerWallet
+    ? normalizeWallet(issuerWallet, { allowSs58: true, label: "issuedBy" })
+    : normalizeWallet(input.issuedBy, { allowSs58: true, label: "issuedBy" });
   const nonce = String(input.nonce ?? `${issuedAt}-${Math.random().toString(36).slice(2, 10)}`);
   const id = grantIdForRecord({ subject, scope, issuedAt, nonce });
   return {
@@ -151,7 +191,7 @@ export function applyRevocation(grant, { revokedBy, revokeNote, now = () => new 
     return { record: grant, alreadyRevoked: true };
   }
   const note = normalizeOptionalString(revokeNote, "revokeNote", { maxLength: 500 });
-  const wallet = revokedBy ? normalizeWallet(revokedBy) : undefined;
+  const wallet = revokedBy ? normalizeWallet(revokedBy, { allowSs58: true, label: "revokedBy" }) : undefined;
   const record = {
     ...grant,
     status: GRANT_STATUS.revoked,
@@ -211,6 +251,10 @@ export function projectGrant(grant) {
     issuedBy: grant.issuedBy,
     issuedAt: grant.issuedAt,
     ...(grant.expiresAt ? { expiresAt: grant.expiresAt } : {}),
+    ...(grant.label ? { label: grant.label } : {}),
+    ...(grant.ownerIssued === true ? { ownerIssued: true } : {}),
+    ...(grant.lastUsedAt ? { lastUsedAt: grant.lastUsedAt } : {}),
+    ...(grant.tokenExpiresAt ? { tokenExpiresAt: grant.tokenExpiresAt } : {}),
     status: grant.status,
     ...(grant.revokedAt ? { revokedAt: grant.revokedAt } : {}),
     ...(grant.revokedBy ? { revokedBy: grant.revokedBy } : {}),

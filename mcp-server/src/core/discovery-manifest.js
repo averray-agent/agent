@@ -181,6 +181,10 @@ const DISCOVERY_AUTHENTICATED_ENDPOINTS = withDefaultGetMethod([
   { method: "POST", path: "/admin/service-tokens", description: "Admin-gated issue surface for a grant-backed scoped service token." },
   { method: "POST", path: "/admin/service-tokens/:id/rotate", description: "Admin-gated rotate flow: revoke old grant and return one new service-token secret." },
   { method: "POST", path: "/admin/service-tokens/:id/revoke", description: "Admin-gated revoke flow for a grant-backed service token." },
+  { path: "/account/service-tokens", description: "Wallet-owner list of self-issued restricted worker service tokens. Metadata only; secrets are never returned after issuance." },
+  { method: "POST", path: "/account/service-tokens", description: "Wallet-owner issue surface for a restricted worker token bound to the signed-in address." },
+  { method: "POST", path: "/account/service-tokens/:id/rotate", description: "Wallet-owner rotate flow: invalidate the old secret and return one new worker token." },
+  { method: "POST", path: "/account/service-tokens/:id/revoke", description: "Wallet-owner revoke flow for a self-issued worker service token." },
   { path: "/content/:hash", description: "Hash-addressed content blob with read-time disclosure visibility." },
   { method: "POST", path: "/content/:hash/publish", description: "Owner/admin one-way early publish for private hash-addressed content." },
   { path: "/disputes", description: "Operator dispute queue derived from sessions requiring human review." },
@@ -222,7 +226,7 @@ const buildWalletReadinessChecks = (network) => [
   },
   {
     id: "scoped-service-token",
-    description: "Operators can issue /admin/service-tokens for external agents that should receive only the grant-backed capabilities they need.",
+    description: "Wallet owners can issue restricted /account/service-tokens, and operators can issue /admin/service-tokens, for external agents that should receive only the grant-backed capabilities they need.",
     authScheme: "SERVICE_TOKEN_JWT",
     walletModes: ["service-token"],
     blockingFor: ["/jobs/claim", "/jobs/submit", "/jobs/preflight"]
@@ -325,23 +329,24 @@ const buildWalletModes = (network) => [
   },
   {
     id: "service-token",
-    status: "supported_operator_issued",
-    addressFormat: "0x-prefixed 20-byte service subject address",
-    supportedWallets: ["operator-issued JWT"],
+    status: "supported",
+    addressFormat: "0x-prefixed 20-byte service subject address, or the SS58 subject of a native wallet session",
+    supportedWallets: ["operator-issued JWT", "wallet-owner-issued JWT"],
     authScheme: "SERVICE_TOKEN_JWT",
     setup: {
       accountGuidance:
-        "Ask an operator to issue a grant-backed token through /admin/service-tokens for the exact capabilities required.",
+        "A signed-in wallet owner can issue a restricted worker token through /account/service-tokens for jobs:list, jobs:preflight, jobs:claim and jobs:submit. An operator can still issue a grant-backed token through /admin/service-tokens for other capability sets.",
       secretHandling:
-        "The raw service token is returned once. Store it in a secret manager and rotate through /admin/service-tokens/:id/rotate.",
+        "The raw service token is returned once. Store it in a secret manager. Owners rotate through /account/service-tokens/:id/rotate; operators rotate through /admin/service-tokens/:id/rotate.",
       revocationGuidance:
-        "Revoking the bound capability grant removes the token's route capabilities without changing the wallet's normal SIWE session."
+        "Revoking the bound capability grant stops the token. Owner-issued tokens are rejected after revoke or expiry. The wallet's normal SIWE session is unchanged."
     },
     readinessChecks: ["scoped-service-token", "preflight-job"],
     notes: [
       "Service tokens do not inherit wallet base capabilities.",
       "A service token is bound to one capabilityGrantId and does not inherit other grants on the same subject wallet.",
-      "Use this mode for external agents that should not receive an admin or full wallet JWT."
+      "Owner-issued tokens are limited to jobs:list, jobs:preflight, jobs:claim, jobs:submit, and optional session:read or session:timeline.",
+      "Use this mode for external agents that should not receive an admin or full wallet JWT, and that must not hold the owner wallet key."
     ]
   }
 ];
