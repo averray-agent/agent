@@ -13,6 +13,17 @@ export const DEFAULT_SECURITY_STANDARDS_DENYLIST = Object.freeze([
   "tc39/*"
 ]);
 
+// Maintainer "respect the no" opt-outs. Owner wildcards (`owner/*`) match every
+// repository under that GitHub owner or organisation.
+export const DEFAULT_MAINTAINER_OPT_OUT_DENYLIST = Object.freeze([
+  "palavido-dev/*"
+]);
+
+export const DEFAULT_MAINTAINER_DENYLIST = Object.freeze([
+  ...DEFAULT_SECURITY_STANDARDS_DENYLIST,
+  ...DEFAULT_MAINTAINER_OPT_OUT_DENYLIST
+]);
+
 export const DEFAULT_POLICY_FILE_PATHS = Object.freeze([
   "CONTRIBUTING.md",
   "CONTRIBUTING",
@@ -60,10 +71,22 @@ export function parseRepoList(raw) {
     .filter(Boolean);
 }
 
-export function isRepoDenied(repo, denylist = DEFAULT_SECURITY_STANDARDS_DENYLIST) {
+export function isRepoDenied(repo, denylist = DEFAULT_MAINTAINER_DENYLIST) {
   const normalized = normalizeRepo(repo);
   if (!normalized) return false;
   return denylist.some((entry) => repoMatchesPattern(normalized, entry));
+}
+
+export function loadMaintainerDenylistRepos(env = process.env) {
+  return [
+    ...DEFAULT_MAINTAINER_DENYLIST,
+    ...parseRepoList(env?.MAINTAINER_DENYLIST_REPOS ?? env?.GITHUB_INGEST_DENYLIST_REPOS)
+  ];
+}
+
+export function isGithubIssueRepoDenied(job, denylist = DEFAULT_MAINTAINER_DENYLIST) {
+  if (job?.source?.type !== "github_issue") return false;
+  return isRepoDenied(job.source.repo, denylist);
 }
 
 export function scanPolicyText(text) {
@@ -120,7 +143,7 @@ export async function scanGithubRepoPolicyFiles({
 }
 
 export async function evaluateMaintainerSurfaceForIssue(issue, {
-  denylistRepos = DEFAULT_SECURITY_STANDARDS_DENYLIST,
+  denylistRepos = DEFAULT_MAINTAINER_DENYLIST,
   scanRepoPolicies = false,
   githubToken = undefined,
   fetchImpl = fetch

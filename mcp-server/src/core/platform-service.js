@@ -1,9 +1,16 @@
+import { getCatalogueDailyBudgetStatusSafely } from "./catalogue-daily-budget.js";
 import { createStateStore } from "./state-store.js";
 import { matchesPublicJobId } from "./public-job-identity.js";
 import { createGithubAuthorsProvider } from "../services/github-author-visibility.js";
 import { requireJobSnapshot } from "./job-snapshot.js";
 import { githubPrWorkerDefinition, isGithubPrJob } from "./github-pr-worker-contract.js";
-import { buildAverrayDisclosureFooter, buildAverrayDisclosureRequirement, inspectAverrayClaimantBinding } from "./maintainer-surface-policy.js";
+import {
+  buildAverrayDisclosureFooter,
+  buildAverrayDisclosureRequirement,
+  inspectAverrayClaimantBinding,
+  isGithubIssueRepoDenied,
+  loadMaintainerDenylistRepos
+} from "./maintainer-surface-policy.js";
 import { loadMaintainerRepoClaimCapConfig } from "./maintainer-repo-claim-cap.js";
 import {
   clearMaintainerRepoCooldown,
@@ -20,7 +27,7 @@ import {
   validateSubmissionContract
 } from "./job-execution-service.js";
 import { VerificationIngestionService } from "../services/verification-ingestion-service.js";
-import { ConfigError, ConflictError, InsufficientLiquidityError, ValidationError } from "./errors.js";
+import { ConfigError, ConflictError, InsufficientLiquidityError, NotFoundError, ValidationError } from "./errors.js";
 import { normalizeSubmission } from "./submission.js";
 import { buildPlatformCapabilities } from "./discovery-manifest.js";
 import {
@@ -131,6 +138,7 @@ export class PlatformService {
     this.workerDailyExposurePolicy = workerDailyExposurePolicy;
     this.catalogueDailyBudget = catalogueDailyBudget;
     this.depositClaimPriorityPolicy = depositClaimPriorityPolicy;
+    this.maintainerDenylistRepos = loadMaintainerDenylistRepos(process.env);
     this.workerProgressionService = undefined;
     this.catalogueLaneDiscipline = undefined;
     this.githubIssueIngestionScheduler = undefined;
@@ -194,7 +202,8 @@ export class PlatformService {
         catalogueDailyBudget: this.catalogueDailyBudget,
         depositClaimPriorityPolicy: this.depositClaimPriorityPolicy,
         repoClaimCap: loadMaintainerRepoClaimCapConfig(process.env),
-        repoCooldown: loadMaintainerRepoCooldownConfig(process.env)
+        repoCooldown: loadMaintainerRepoCooldownConfig(process.env),
+        denylistRepos: this.maintainerDenylistRepos
       }
     );
     this.verificationIngestionService = new VerificationIngestionService(
@@ -265,7 +274,8 @@ export class PlatformService {
       ...catalogOptions
     } = options;
     const jobs = this.jobCatalogService.listJobs({ ...catalogOptions, now })
-      .filter((job) => !jobId || matchesPublicJobId(job, jobId));
+      .filter((job) => !jobId || matchesPublicJobId(job, jobId))
+      .filter((job) => catalogOptions.includeArchived || !this.isPublicGithubIssueDenied(job));
     await this.refreshExternalPostingClaimability(jobs, { replace: !jobId });
     const rewardBank = jobs.length > 0
       ? await this.resolveRewardBankHealthForClaimability(now)
@@ -696,8 +706,9 @@ export class PlatformService {
     };
   }
 
-  updateJobLifecycle(jobId, patch = {}) {
-    return this.catalogueMutations.updateLifecycle(jobId, patch);
+  updateJobLifecycle(jobId, patch = {}, adminWallet) {
+    return this.catalogueMutations.updateLifecycle(jobId, patch, fields =>
+      this.logger?.info({ ...fields, adminWallet }, "catalogue.retirement_tombstone"));
   }
 
   getJobLifecycleSummary() {
@@ -774,6 +785,7 @@ export class PlatformService {
       jobStaleSweeper,
       submittedJobAutoVerifier,
       catalogueLanes,
+      catalogueDailyBudget,
       recentSessions,
       hostDiagnostics,
       siweAuthTelemetry,
@@ -937,6 +949,7 @@ export class PlatformService {
         lastRun: undefined
       },
       getCatalogueLaneStatusSafely(this.catalogueLaneDiscipline),
+      getCatalogueDailyBudgetStatusSafely(this.catalogueDailyBudget),
       this.jobExecutionService.listRecentSessions(14),
       Promise.resolve().then(() => collectHostDiagnostics()),
       resolveSiweAuthTelemetry(this.stateStore),
@@ -1106,6 +1119,7 @@ export class PlatformService {
       },
       anomalies,
       ops: {
+        catalogueDailyBudget,
         recentSessions: recentSessions.map((session) => ({
           sessionId: session.sessionId,
           wallet: session.wallet,
@@ -1147,6 +1161,7 @@ export class PlatformService {
       jobStaleSweeper,
       submittedJobAutoVerifier,
       scheduler,
+      rejectedJobFinalizer: this.rejectedJobFinalizer?.getStatus(),
       githubPrReview: await this.githubPrReview?.getStatus?.(),
       githubAuthors: await this.getGithubAuthors(),
       hostDiagnostics,
@@ -1215,6 +1230,9 @@ export class PlatformService {
         includeStale,
         now
       });
+    if (!session?.jobSnapshot && !includeArchived && this.isPublicGithubIssueDenied(definition)) {
+      throw new NotFoundError(`Unknown job: ${jobId}`, "job_not_found");
+    }
     return githubPrWorkerDefinition(restrictDesignatedJobForPublic(await this.attachClaimState(
       definition,
       { wallet: currentWallet ?? wallet, now }
@@ -1277,7 +1295,8 @@ export class PlatformService {
   }
 
   async recommendJobs(wallet) {
-    const recommendations = await this.jobCatalogService.recommendJobs(wallet);
+    const recommendations = (await this.jobCatalogService.recommendJobs(wallet))
+      .filter((recommendation) => !this.isPublicGithubIssueDenied(this.getJobDefinition(recommendation.jobId)));
     return this.depositClaimPriorityPolicy
       ? recommendations.map((recommendation) => ({
         ...recommendation,
@@ -1286,6 +1305,10 @@ export class PlatformService {
         )
       }))
       : recommendations;
+  }
+
+  isPublicGithubIssueDenied(job) {
+    return isGithubIssueRepoDenied(job, this.maintainerDenylistRepos);
   }
 
   async tierLadder(wallet) {
@@ -1410,7 +1433,7 @@ export class PlatformService {
       const catalogueDailyBudget = this.catalogueDailyBudget
         && workerExposure?.eligible !== false
         && dailyExposure?.eligible !== false
-        ? await this.catalogueDailyBudget.evaluate({ job, workerExposure })
+        ? await this.catalogueDailyBudget.evaluate({ job, workerExposure, catalogueAccess: dailyExposure?.catalogueAccess })
         : undefined;
       const exposureDecision = workerExposure?.eligible === false
         ? workerExposure

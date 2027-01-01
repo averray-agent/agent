@@ -1,5 +1,7 @@
-import { createHash } from "node:crypto";
-import { githubReviewDisposition } from "../core/github-review-disposition.js";
+import { createHash, randomUUID } from "node:crypto";
+import { GITHUB_GONE_RUNS, githubReviewDisposition } from "../core/github-review-disposition.js";
+import { ConflictError } from "../core/errors.js";
+import { submittedGithubPullRequest } from "./verifier-handlers.js";
 import { boundGithubAuthor } from "./github-author-visibility.js";
 import { requireJobSnapshot } from "../core/job-snapshot.js";
 import { AUTO_DECIDABLE_MODES } from "./submitted-job-auto-verifier.js";
@@ -18,8 +20,15 @@ import {
   loadGithubPrSelfMergeConfig
 } from "../core/github-claim-guardrails.js";
 
+function currentMissingUpstream(observation, lastRun) {
+  const missing = observation?.missingUpstream;
+  return lastRun?.runId && missing?.runId === lastRun.runId && missing.runs >= GITHUB_GONE_RUNS
+    ? missing : undefined;
+}
+
 export class GithubPrReviewService {
   constructor({ stateStore, verifierService, githubToken = process.env.GITHUB_TOKEN,
+    fetchImpl = globalThis.fetch,
     slaHours = positive(process.env.GITHUB_PR_REVIEW_SLA_HOURS, 48),
     intervalMs = positive(process.env.GITHUB_PR_REVIEW_POLL_MINUTES, 30) * 60_000, logger = console,
     repoCooldown = undefined, selfMerge = undefined, loadPersonLinks = loadGithubPersonLinks }) {
@@ -30,6 +39,19 @@ export class GithubPrReviewService {
     this.selfMerge = selfMerge?.mode === "enforce" || selfMerge?.mode === "log"
       ? { mode: selfMerge.mode }
       : loadGithubPrSelfMergeConfig(process.env);
+    this.githubRead = (path) => fetchImpl(`https://api.github.com${path}`, {
+      headers: { authorization: `Bearer ${githubToken.trim()}`, accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(5000), redirect: "error"
+    });
+    this.probeAccess = async () => {
+      try {
+        // /user requires authentication, unlike an anonymous rate-limit read.
+        const response = await this.githubRead("/user");
+        return response.status === 200 && Number.isSafeInteger((await response.json()).id);
+      } catch {
+        return false;
+      }
+    };
     this.enabled = Boolean(githubToken?.trim());
     this.githubUpstream = { ok: false, lastSuccessAt: null,
       lastError: this.enabled ? "github_not_checked" : "github_token_unconfigured" };
@@ -37,6 +59,38 @@ export class GithubPrReviewService {
     this.schedulerLoop = new GuardedSchedulerLoop({ host: this, name: "github-pr-review", intervalMs,
       runTimeoutMs: Math.max(intervalMs, 180_000), runOnce: (now) => this.runOnce(now),
       evaluateOutcome: (summary) => summaryErrorsOutcome(summary, "github_pr_review_errors"), logger });
+  }
+
+  async requireCurrentGone(sessionId) {
+    // Re-read the persisted head too. Another process may have polled
+    // since this instance loaded its history.
+    const observation = await this.stateStore.getMutationReceipt("github_pr_review_observation", sessionId);
+    const history = await this.stateStore.getMutationReceipt("github_pr_review_runs", "recent");
+    const latest = history?.runs?.[0];
+    if (!currentMissingUpstream(observation, latest) || (this.lastRun && this.lastRun.runId !== latest.runId)) {
+      throw new ConflictError("The latest GitHub poll does not confirm this session as gone.", "upstream_not_gone");
+    }
+  }
+
+  async confirmMissingPullRequest(session) {
+    await this.requireCurrentGone(session.sessionId);
+    const { parsedPr } = submittedGithubPullRequest(session.submission);
+    let status;
+    if (this.enabled && parsedPr) {
+      try {
+        const response = await this.githubRead(`/repos/${parsedPr.repo}/pulls/${parsedPr.pullNumber}`);
+        status = response.status;
+        await response.body?.cancel();
+      } catch {
+        throw new ConflictError("GitHub pull request read failed.", "upstream_unavailable");
+      }
+    }
+    if (status === 200) throw new ConflictError("The pull request is readable again.", "upstream_present");
+    if (![404, 410].includes(status) || !await this.probeAccess()) {
+      throw new ConflictError("Cannot confirm the pull request is missing.", "upstream_unavailable");
+    }
+    // The poll may have advanced while GitHub was responding.
+    await this.requireCurrentGone(session.sessionId);
   }
 
   async pending({ now = new Date(), upstream = true } = {}) {
@@ -54,12 +108,18 @@ export class GithubPrReviewService {
         try { ({ job } = requireJobSnapshot(session)); } catch (error) { integrityError = error.code ?? error.message; }
         const mode = job?.verifierConfig?.handler ?? job?.verifierMode ?? null;
         if (AUTO_DECIDABLE_MODES.includes(mode)) continue;
-        let githubLookup, previewOutcome, previewError = false;
+        let githubLookup, previewOutcome, previewReasonCode = null, workerAction = null, previewError = false;
         if (upstream && mode === "github_pr") {
           try {
             const preview = await this.verifierService.previewSubmission({ sessionId: session.sessionId });
-            githubLookup = preview.githubLookup;
+            githubLookup = pollLookup(preview);
             previewOutcome = preview.outcome;
+            previewReasonCode = preview.reasonCode ?? null;
+            if (completeGithubRead(githubLookup) && githubLookup.prBodyReadable === true
+              && preview.evidence?.claimantBindingRequired === true) {
+              const status = githubLookup.claimantBinding?.status;
+              if (status === "missing" || status === "mismatched") workerAction = "claimant_line_" + status;
+            }
           }
           catch (error) {
             previewError = true;
@@ -73,7 +133,7 @@ export class GithubPrReviewService {
           wallet: session.wallet, reward: { amount: job?.rewardAmount ?? null, asset: job?.rewardAsset ?? null },
           verifierMode: mode, submittedAt, ageMs, ageHours: ageMs === null ? null : ageMs / 3_600_000,
           prUrl: githubLookup?.htmlUrl ?? submission?.prUrl ?? null,
-          upstream: githubLookup ?? { status: "not_checked" }, previewOutcome, previewError,
+          upstream: githubLookup ?? { status: "not_checked" }, previewOutcome, previewReasonCode, workerAction, previewError,
           ...(integrityError ? { integrityError } : {}) });
       }
       if (page.length < 100) break;
@@ -91,6 +151,12 @@ export class GithubPrReviewService {
       const observation = await this.stateStore.getMutationReceipt?.("github_pr_review_observation", item.sessionId);
       return { ...item, observation, disposition: githubReviewDisposition(observation) };
     }));
+    const upstreamGone = classified.flatMap(({ sessionId, observation }) => {
+      const missing = currentMissingUpstream(observation, this.lastRun);
+      if (!missing) return [];
+      const { endpoint, status, firstSeenAt, runs } = missing;
+      return [{ sessionId, endpoint, status, firstSeenAt, runs }];
+    });
     const slaMs = this.slaHours * 3_600_000;
     const overdue = classified.filter((item) => item.disposition === "operator_review" && item.ageMs > slaMs);
     const holds = classified.filter((item) => item.disposition === "human_review");
@@ -104,13 +170,18 @@ export class GithubPrReviewService {
     }).sort((a, b) => holdAgeMs(b) - holdAgeMs(a));
     return { enabled: this.enabled, running: this.running, intervalMs: this.intervalMs,
       count: queue.count, oldestAgeMs: queue.oldestAgeMs, githubPrCount: github.length,
+      upstreamGone,
       githubUpstream: this.getUpstreamHealth(now, github.length),
       oldestGithubAgeMs, slaHours: this.slaHours,
       waitingForMerge: classified.filter((item) => item.disposition === "waiting_for_merge").length,
       overdueReview: overdue.length,
       selfMergeHolds: holds.length,
       selfMergeHoldSessionIds: holds.slice(0, 50).map((item) => item.sessionId),
-      warnings: [...(overdue.length > 0 ? [{
+      warnings: [...(upstreamGone.length ? [{
+        code: "github_pr_review_upstream_gone", severity: "warning", count: upstreamGone.length,
+        sessionIds: upstreamGone.map((item) => item.sessionId),
+        message: "GitHub no longer returns these pull requests or repositories. Operator review required."
+      }] : []), ...(overdue.length > 0 ? [{
         code: "github_pr_review_overdue", severity: "warning", oldestAgeMs: overdue[0].ageMs,
         count: overdue.length, sessionIds: overdue.slice(0, 50).map((item) => item.sessionId),
         sessionId: overdue[0].sessionId, message: "GitHub PR review is overdue; operator review required."
@@ -123,7 +194,7 @@ export class GithubPrReviewService {
   }
 
   async runOnce(now = new Date()) {
-    const summary = { startedAt: now.toISOString(), reviewed: [], observed: [], skipped: [], errors: [] };
+    const summary = { runId: randomUUID(), startedAt: now.toISOString(), reviewed: [], observed: [], skipped: [], errors: [] };
     try {
       await this.loadRunHistory();
       return await this.reviewQueue(now, summary);
@@ -151,10 +222,29 @@ export class GithubPrReviewService {
     }
     const queue = await this.pending({ now });
     const githubItems = queue.items.filter((entry) => entry.verifierMode === "github_pr");
-    const failedRead = githubItems.find((item) => !completeGithubRead(item.upstream));
-    if (githubItems.some((item) => completeGithubRead(item.upstream))) {
-      this.githubUpstream.lastSuccessAt = now.toISOString();
+    const access = githubItems.some((item) => completeGithubRead(item.upstream))
+      || (githubItems.some(isMissing) && await this.probeAccess());
+    if (access) this.githubUpstream.lastSuccessAt = now.toISOString();
+    const gone = new Set();
+    for (const item of githubItems) {
+      if (!access || !isMissing(item)) continue;
+      try {
+        const previous = await this.stateStore.getMutationReceipt("github_pr_review_observation", item.sessionId);
+        const last = previous?.missingUpstream;
+        // Link to the immediately preceding poll, even across restarts. A
+        // failed walk, lost access or intervening success breaks the streak.
+        const endpoint = item.upstream.endpoint ?? pullEndpoint(item.prUrl);
+        const prior = last && last.runId === this.lastRun?.runId && last.endpoint === endpoint ? last : null;
+        const missingUpstream = { endpoint, status: Number(item.upstream.reason.slice(-3)),
+          firstSeenAt: prior?.firstSeenAt ?? summary.startedAt, runs: (prior?.runs ?? 0) + 1, runId: summary.runId };
+        await this.stateStore.upsertMutationReceipt("github_pr_review_observation", item.sessionId,
+          { ...previous, missingUpstream });
+        if (missingUpstream.runs >= GITHUB_GONE_RUNS) gone.add(item.sessionId);
+      } catch (error) {
+        summary.errors.push({ sessionId: item.sessionId, ...runError(error, "github_missing_observation_failed") });
+      }
     }
+    const failedRead = githubItems.find((item) => !completeGithubRead(item.upstream) && !gone.has(item.sessionId));
     if (githubItems.length) {
       delete this.githubUpstream.state;
       this.githubUpstream.ok = !failedRead;
@@ -166,6 +256,15 @@ export class GithubPrReviewService {
     for (const item of githubItems) {
       try {
         const upstream = item.upstream;
+        if (!completeGithubRead(upstream)) {
+          const prior = await this.stateStore.getMutationReceipt("github_pr_review_observation", item.sessionId);
+          if (prior?.workerAction) await this.stateStore.upsertMutationReceipt("github_pr_review_observation",
+            item.sessionId, { ...prior, workerAction: null });
+        }
+        if (gone.has(item.sessionId)) {
+          summary.skipped.push({ sessionId: item.sessionId, reason: "upstream_gone" });
+          continue;
+        }
         if (!completeGithubRead(upstream)) {
           const unavailable = Object.entries(upstream.partial ?? {})
             .filter(([, value]) => value === "unavailable").map(([endpoint]) => endpoint);
@@ -189,18 +288,25 @@ export class GithubPrReviewService {
           merged: upstream.merged, state: upstream.state, headSha: upstream.headSha,
           checks: upstream.checkState ?? { ciStatus: upstream.ciStatus, policyGates: upstream.policyGates, ciExclusions: upstream.ciExclusions }
         })).digest("hex");
-        const previous = await this.stateStore.getMutationReceipt("github_pr_review_observation", item.sessionId);
+        const stored = await this.stateStore.getMutationReceipt("github_pr_review_observation", item.sessionId);
+        const previous = stored?.missingUpstream ? { ...stored, missingUpstream: null } : stored;
         let observation = { ...previous,
           previousFingerprint: previous?.previousFingerprint ?? previous?.fingerprint ?? null,
           previousObservedAt: previous?.previousObservedAt ?? previous?.observedAt ?? null };
         // Dedupe observations, not admission to settlement: a first observation
         // (or an old receipt written before this fix) may already be approved.
-        if (previous?.fingerprint !== fingerprint || previous?.previewOutcome !== item.previewOutcome || previous?.merged !== (upstream.merged === true) || previous?.upstreamState !== upstream.state) {
+        if (previous?.fingerprint !== fingerprint || previous?.previewOutcome !== item.previewOutcome
+          || previous?.workerAction !== item.workerAction || previous?.previewReasonCode !== item.previewReasonCode
+          || previous?.merged !== (upstream.merged === true) || previous?.upstreamState !== upstream.state) {
           observation = { ...previous, fingerprint, previewOutcome: item.previewOutcome,
+            workerAction: item.workerAction, previewReasonCode: item.previewReasonCode,
             merged: upstream.merged === true, upstreamState: upstream.state, observedAt: now.toISOString(),
             previousFingerprint: previous?.fingerprint ?? null, previousObservedAt: previous?.observedAt ?? null };
           await this.stateStore.upsertMutationReceipt("github_pr_review_observation", item.sessionId, observation);
           summary.observed.push(item.sessionId);
+        } else if (stored?.missingUpstream) {
+          // Even a byte-identical recovered PR must clear its missing disposition.
+          await this.stateStore.upsertMutationReceipt("github_pr_review_observation", item.sessionId, previous);
         }
         if (upstream.merged === true && item.previewOutcome === "approved"
           && (await this.stateStore.getSession(item.sessionId))?.status === "submitted") {
@@ -397,7 +503,7 @@ function runError(error, fallback) {
 }
 
 function runCounts(run) {
-  return { startedAt: run.startedAt, finishedAt: run.finishedAt, counts: run.counts,
+  return { runId: run.runId, startedAt: run.startedAt, finishedAt: run.finishedAt, counts: run.counts,
     skipReasons: run.skipReasons ?? {},
     consecutiveUpstreamUnavailableRuns: run.consecutiveUpstreamUnavailableRuns,
     consecutivePreviewErrorRuns: run.consecutivePreviewErrorRuns };
@@ -411,4 +517,27 @@ function publicGithubError(upstream) {
   if (upstream?.status === "verified") return "github_lookup_partial";
   return /^github_api_(?:[1-5]\d{2}|error)$/u.test(upstream?.reason ?? "")
     ? upstream.reason : "github_lookup_unavailable";
+}
+
+function pullEndpoint(url) {
+  const match = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/iu.exec(url);
+  return match ? `/repos/${match[1]}/pulls/${match[2]}` : "/repos/{owner}/{repo}/pulls/{number}";
+}
+
+function isMissing(item) {
+  return !item.previewError && item.upstream.status === "unavailable"
+    && ["github_api_404", "github_api_410"].includes(item.upstream.reason);
+}
+
+function pollLookup({ githubLookup, evidence, checks }) {
+  const repoError = evidence?.sourceRepoIdentity?.lookupFailureReason;
+  // An optional name lookup can fail while the PR base proves identity.
+  // Only a required repository read may override a complete PR read.
+  if (completeGithubRead(githubLookup) && checks?.repoMatchMethod === "unknown" && repoError) {
+    return { status: "unavailable", reason: repoError, endpoint: `/repos/${evidence.expectedRepo}` };
+  }
+  if (githubLookup?.status === "unavailable" && evidence?.repo && evidence.pullNumber) {
+    return { ...githubLookup, endpoint: `/repos/${evidence.repo}/pulls/${evidence.pullNumber}` };
+  }
+  return githubLookup;
 }

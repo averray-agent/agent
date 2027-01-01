@@ -96,6 +96,31 @@ test("ingestGithubIssues skips denylisted repos", async () => {
   assert.equal(payload.skippedDetails[0].reason, "repo_denylisted");
 });
 
+test("ingestGithubIssues skips maintainer opt-out owner wildcards", async () => {
+  const payload = await ingestGithubIssues({
+    query: "is:issue is:open label:good-first-issue",
+    limit: 5,
+    minScore: 55,
+    fetchImpl: async () => ({
+      ok: true,
+      async json() {
+        return {
+          items: [{
+            ...GOOD_ISSUE,
+            html_url: "https://github.com/palavido-dev/gratis-gis/issues/1344",
+            repository_url: "https://api.github.com/repos/palavido-dev/gratis-gis"
+          }]
+        };
+      }
+    })
+  });
+
+  assert.equal(payload.count, 0);
+  assert.equal(payload.jobs.length, 0);
+  assert.equal(payload.skippedDetails[0].repo, "palavido-dev/gratis-gis");
+  assert.equal(payload.skippedDetails[0].reason, "repo_denylisted");
+});
+
 test("ingestGithubIssues skips default security and standards denylist repos", async () => {
   const payload = await ingestGithubIssues({
     query: "is:issue is:open label:good-first-issue",

@@ -2064,6 +2064,16 @@ export class BlockchainGateway {
     });
   }
 
+  async finalizeRejectedJob(jobId) {
+    return this.withGatewayError("finalizeRejectedJob", async () => {
+      this.requireSigner("finalizeRejectedJob");
+      // Never route a finalization through the draining escrow.
+      const tx = await this.escrowContract.finalizeRejectedJob(this.toJobId(jobId));
+      await this.waitForTransaction(tx, "finalizeRejectedJob", jobId);
+      return tx.hash;
+    });
+  }
+
   async handleClaimTimeout(jobId) {
     return this.withGatewayError("handleClaimTimeout", async () => {
       this.requireSigner("handleClaimTimeout");

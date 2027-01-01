@@ -17,6 +17,7 @@ import { markAppMilestone } from "@/lib/ui/app-performance.js";
 import { WalletSignInFlow } from "@/components/auth/WalletSignInFlow";
 import {
   buildClaimTerms,
+  claimRetry,
   filterHumanWorkListings,
   isHumanWorkListing,
   jobDefinitionFailureKind,
@@ -33,16 +34,24 @@ import { asRecord, stringList, text } from "./types";
 
 export function WorkJobDetail({ jobId }: { jobId: string }) {
   const auth = useAuth();
+  return <JobTerms key={JSON.stringify([jobId, auth.wallet, auth.authenticated])} jobId={jobId} />;
+}
+
+function JobTerms({ jobId }: { jobId: string }) {
+  const auth = useAuth();
   const walletProvider = useWalletProvider();
   const jobsQuery = useHumanWorkJobs();
   const definitionQuery = useJobDefinition(jobId);
-  const preflightQuery = useJobPreflight(auth.authenticated ? jobId : null);
+  const [claimError, setClaimError] = useState<{ message: string; retry: ReturnType<typeof claimRetry> } | null>(null);
+  const preflightQuery = useJobPreflight(auth.authenticated ? jobId : null, (data) => {
+    if (asRecord(data)?.eligible === true || claimRetry({ preflight: data })) setClaimError(null);
+  });
   const eligibilityQuery = useJobEligibility(auth.authenticated ? jobId : null);
   const netRewardQuery = useJobNetReward(auth.authenticated ? jobId : null);
   const [claiming, setClaiming] = useState(false);
   const [nowMs, setNowMs] = useState<number | null>(null);
   const [definitionCopied, setDefinitionCopied] = useState(false);
-  const [claimError, setClaimError] = useState<string | null>(null);
+  const lastRetry = useRef(-Infinity);
   const firstLiveTermsMarked = useRef(false);
 
   const listing = useMemo(
@@ -64,6 +73,15 @@ export function WorkJobDetail({ jobId }: { jobId: string }) {
     eligibility: eligibilityQuery.data,
     netReward: netRewardQuery.data
   });
+  const retryAt = claimError?.retry?.at ?? terms.retry?.at;
+  useEffect(() => {
+    if (nowMs === null || retryAt == null || nowMs < retryAt || !auth.authenticated) return;
+    const last = lastRetry.current;
+    if (retryAt <= last && nowMs - last < 60_000) return;
+    lastRetry.current = nowMs;
+    void Promise.allSettled([preflightQuery.mutate(), eligibilityQuery.mutate(), netRewardQuery.mutate()]);
+  }, [nowMs, retryAt, auth.authenticated, preflightQuery.mutate, eligibilityQuery.mutate, netRewardQuery.mutate]);
+
   const walletChecksLoading = auth.authenticated
     && (preflightQuery.isLoading || eligibilityQuery.isLoading || netRewardQuery.isLoading);
   const walletChecksFailed = auth.authenticated
@@ -79,8 +97,8 @@ export function WorkJobDetail({ jobId }: { jobId: string }) {
     schemaFailed: Boolean(schemaQuery.error),
     walletChecksLoading,
     walletChecksFailed,
-    eligible: terms.eligible,
-    refusalReason: terms.refusalReason,
+    eligible: terms.eligible && !claimError?.retry,
+    refusalReason: claimError?.retry ? claimError.message : terms.refusalReason,
   });
   const canClaim = auth.authenticated && actionReadiness.enabled;
 
@@ -107,7 +125,10 @@ export function WorkJobDetail({ jobId }: { jobId: string }) {
       if (!sessionId) throw new Error("Claim succeeded without a session id. The workspace was not opened.");
       window.location.assign(workSessionHref(sessionId));
     } catch (error) {
-      setClaimError(extractApiErrorMessage(error) ?? (error instanceof Error ? error.message : "Claim failed."));
+      setClaimError({
+        message: extractApiErrorMessage(error) ?? (error instanceof Error ? error.message : "Claim failed."),
+        retry: claimRetry({ error })
+      });
     } finally {
       setClaiming(false);
     }
@@ -229,7 +250,7 @@ export function WorkJobDetail({ jobId }: { jobId: string }) {
           <p>Opens to everyone at <time dateTime={priority.openAt}>{priority.openAt}</time>.</p>
         </div>
       ) : null}
-      {claimError ? <p className="rounded-[var(--radius-sm)] bg-[var(--warn-soft)] px-4 py-3 text-sm text-[var(--warn)]" role="alert">{claimError}</p> : null}
+      {claimError ? <p className="rounded-[var(--radius-sm)] bg-[var(--warn-soft)] px-4 py-3 text-sm text-[var(--warn)]" role="alert">{claimError.message} {claimError.retry?.message}</p> : null}
       {!auth.authenticated ? (
         <div className="grid gap-3 rounded-[var(--radius-lg)] border border-[var(--line)] bg-[var(--paper-solid)] p-5">
           <p className="text-sm font-semibold">Check this task with your wallet</p>

@@ -1,3 +1,4 @@
+import { AVERRAY_CLAIMANT_LABELS } from "../core/maintainer-surface-policy.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { GithubPrReviewService } from "./github-pr-review-service.js";
@@ -150,11 +151,11 @@ test("upstream-unavailable fallback never emits arbitrary upstream reason and er
   const failed = await review.runOnce();
   assert.deepEqual(failed.errors, [{ sessionId: "pr", code: "github_pr_review_failed", message: "x".repeat(256) }]);
 });
-async function add(store, id, mode = "github_pr", status = "submitted") {
+async function add(store, id, mode = "github_pr", status = "submitted", requireClaimantBinding = false) {
   const job = { id, title: id, rewardAmount: 1, rewardAsset: "USDC", verifierMode: mode,
     lifecycle: { createdAt: "2026-09-01T00:00:00Z" },
     source: { type: "github_issue", repo: "owner/repo", issueNumber: 1 },
-    verifierConfig: { handler: mode, version: 1, minimumScore: 80 } };
+    verifierConfig: { handler: mode, version: 1, requireClaimantBinding, minimumScore: 80 } };
   return store.upsertSession({ sessionId: id, jobId: id, status, wallet, submittedAt,
     jobSnapshot: buildJobSnapshot(job), submission: normalizeSubmission({ prUrl: "https://github.com/owner/repo/pull/2",
       summary: "Fix issue #1", tests: "Local test passed" }) });
@@ -217,18 +218,20 @@ test("pending is exactly all submitted non-auto sessions, including sessions old
   assert.equal(overdue.oldestAgeMs, 48 * 3_600_000 + 60_000);
 });
 
-async function liveFixture() {
+async function liveFixture(intercept, required = false) {
   const store = new MemoryStateStore();
-  await add(store, "pr");
+  await add(store, "pr", "github_pr", "submitted", required);
   const upstream = { merged: false, conclusion: "success", sha: "first" };
   const registry = new VerifierRegistry({ githubToken: "test-token", fetchImpl: async (url) => {
+    const response = intercept?.(url);
+    if (response) return response;
     if (url.endsWith("/status")) return Response.json({ statuses: [] });
     if (url.endsWith("/check-runs")) return Response.json({ check_runs: [{ name: "tests", status: "completed", conclusion: upstream.conclusion }] });
     if (url.endsWith("/reviews")) return Response.json([]);
     return Response.json({ html_url: "https://github.com/owner/repo/pull/2", state: upstream.merged ? "closed" : "open", merged: upstream.merged,
       user: { login: "VerifiedAuthor" },
       base: { repo: { id: 42, full_name: "owner/repo", created_at: "2026-08-24T00:00:00Z" } },
-      head: { sha: upstream.sha }, title: "Fix #1", body: `Closes #1. Averray claimant wallet: ${wallet}` });
+      head: { sha: upstream.sha }, title: "Fix #1", body: "body" in upstream ? upstream.body : `Closes #1. Averray claimant wallet: ${wallet}` });
   } });
   const writes = [];
   const platform = { resumeSession: (id) => store.getSession(id), ingestVerification: async (id, verdict) => {
@@ -900,4 +903,209 @@ test("held sessions are listed on review status and become overdue after the SLA
   assert.equal(warning.oldestAgeMs, 49 * 3_600_000);
   assert.equal(warning.sessionIds, undefined);
   assert.match(warning.message, /operator releases it/);
+});
+
+test("three PR 404s with a complete sibling survive restart and only list the submitted session", async (t) => {
+  const f = await liveFixture((url) => url.endsWith("/pulls/2") && new Response(null, { status: 404 }));
+  await add(f.store, "healthy");
+  const verifySubmission = t.mock.method(f.verifier, "verifySubmission");
+  const preview = f.verifier.previewSubmission.bind(f.verifier);
+  f.verifier.previewSubmission = (args) => args.sessionId === "healthy"
+    ? { githubLookup: { status: "verified", merged: false } } : preview(args);
+  const fetchImpl = t.mock.fn();
+  const make = () => new GithubPrReviewService({ stateStore: f.store, verifierService: f.verifier,
+    githubToken: "fixture", fetchImpl, logger: {} });
+  let review = make();
+  const first = new Date(submittedAt);
+  for (let n = 1; n <= 4; n++) {
+    if (n === 3) review = make();
+    const now = new Date(+first + (n - 1) * 60_000);
+    const run = await review.runOnce(now);
+    const status = await review.getStatus(now);
+    assert.deepEqual(run.errors, []);
+    assert.equal(run.consecutiveUpstreamUnavailableRuns, n < 3 ? n : 0);
+    assert.equal(run.counts.upstreamUnavailable, n < 3 ? 1 : 0);
+    assert.equal(run.skipReasons.upstream_gone ?? 0, n < 3 ? 0 : 1);
+    assert.equal(status.githubUpstream.ok, n >= 3);
+    assert.equal(status.githubUpstream.lastError, n < 3 ? "github_api_404" : null);
+    assert.deepEqual(status.upstreamGone, n < 3 ? [] : [{ sessionId: "pr", endpoint: "/repos/owner/repo/pulls/2",
+      status: 404, runs: n, firstSeenAt: first.toISOString() }]);
+    assert.deepEqual(status.warnings.map(({ code, count, sessionIds }) => ({ code, count, sessionIds })),
+      n < 3 ? [] : [{ code: "github_pr_review_upstream_gone", count: 1, sessionIds: ["pr"] }]);
+    assert.equal((await f.store.getSession("pr")).status, "submitted");
+    assert.deepEqual(run.reviewed, []);
+  }
+  assert.equal(fetchImpl.mock.callCount(), 0);
+  assert.equal(verifySubmission.mock.callCount(), 0);
+  assert.deepEqual(f.writes, []);
+});
+
+test("404 and 410 require authenticated access in this poll, and a failed probe breaks the streak", async (t) => {
+  for (const code of [404, 410]) {
+    const store = new MemoryStateStore();
+    await add(store, "missing");
+    await add(store, "also-missing");
+    const verifySubmission = t.mock.fn();
+    let result = 200;
+    const probes = [];
+    const review = new GithubPrReviewService({ stateStore: store, githubToken: "fixture", logger: {},
+      fetchImpl: async (url, options) => {
+        probes.push([url, options.headers.authorization]);
+        if (result === "network") throw new Error("unreachable");
+        return Response.json({ id: 12 }, { status: result });
+      },
+      verifierService: { verifySubmission, previewSubmission: () => ({ outcome: "approved",
+        githubLookup: { status: "unavailable", merged: true, reason: "github_api_" + code } }) } });
+    for (const [http, gone] of [[200, false], [200, false], [401, false], ["network", false], [403, false],
+      [200, false], [200, false], [200, true], [401, false]]) {
+      result = http;
+      const run = await review.runOnce();
+      assert.equal(run.counts.upstreamUnavailable, gone ? 0 : 2);
+      assert.equal(run.skipReasons.upstream_gone ?? 0, gone ? 2 : 0);
+      const status = await review.getStatus();
+      assert.equal(status.githubUpstream.ok, gone);
+      assert.equal(status.upstreamGone.length, gone ? 2 : 0);
+      assert.equal(status.warnings.some((w) => w.code === "github_pr_review_read_failures"),
+        run.consecutiveUpstreamUnavailableRuns >= 3);
+    }
+    assert.deepEqual(probes, Array(9).fill(["https://api.github.com/user", "Bearer fixture"]));
+    assert.equal(verifySubmission.mock.callCount(), 0);
+  }
+});
+
+test("real HTTP errors and transport failures stay unavailable even alongside proven access", async () => {
+  for (const status of [401, 403, 429, 500, 502, "network", "timeout"]) {
+    const f = await liveFixture((url) => {
+      if (!url.endsWith("/pulls/2")) return;
+      if (typeof status === "string") throw new Error(status);
+      return new Response(null, { status });
+    });
+    await add(f.store, "healthy");
+    const preview = f.verifier.previewSubmission.bind(f.verifier);
+    f.verifier.previewSubmission = (args) => args.sessionId === "healthy"
+      ? { githubLookup: { status: "verified", merged: false } } : preview(args);
+    f.review.logger = {};
+    for (let n = 1; n <= 3; n++) {
+      const run = await f.review.runOnce();
+      assert.equal(run.counts.upstreamUnavailable, 1);
+      assert.equal(run.consecutiveUpstreamUnavailableRuns, n);
+      const health = await f.review.getStatus();
+      assert.equal(health.githubUpstream.ok, false);
+      assert.deepEqual(health.upstreamGone, []);
+      assert.deepEqual(health.warnings.map((w) => w.code), n === 3 ? ["github_pr_review_read_failures"] : []);
+    }
+  }
+});
+
+test("only a required repository 410 counts, and partial checks cannot prove access", async () => {
+  let required = true;
+  const f = await liveFixture((url) => {
+    if (url.endsWith("/owner/repo")) return new Response(null, { status: 410 });
+    if (required && url.endsWith("/pulls/2")) return Response.json({ state: "open", head: { sha: "abc" } });
+  });
+  await add(f.store, "partial");
+  let access = false;
+  const preview = f.verifier.previewSubmission.bind(f.verifier);
+  f.verifier.previewSubmission = (args) => args.sessionId === "partial"
+    ? { githubLookup: { status: "verified", partial: { reviews: "unavailable" } } } : preview(args);
+  const review = new GithubPrReviewService({ stateStore: f.store, verifierService: f.verifier,
+    githubToken: "fixture", logger: {}, fetchImpl: async () => Response.json({ id: 42 }, { status: access ? 200 : 403 }) });
+  for (let n = 0; n < 3; n++) assert.equal((await review.runOnce()).counts.upstreamUnavailable, 2);
+  access = true;
+  for (let n = 0; n < 3; n++) await review.runOnce();
+  const status = await review.getStatus();
+  assert.equal(status.upstreamGone[0].endpoint, "/repos/owner/repo");
+  assert.equal(status.upstreamGone[0].status, 410);
+  assert.equal(status.githubUpstream.lastError, "github_lookup_partial");
+  assert.equal(status.warnings.find((w) => w.code === "github_pr_review_read_failures").upstreamUnavailableCount, 1);
+  required = false;
+  assert.equal((await review.runOnce()).counts.upstreamUnavailable, 1);
+  assert.deepEqual((await review.getStatus()).upstreamGone, []);
+});
+
+test("a complete, unchanged read resets missing evidence and preserves existing observations", async () => {
+  const store = new MemoryStateStore();
+  await add(store, "pr");
+  const healthy = { status: "verified", state: "open", merged: false, headSha: "same" };
+  let githubLookup = healthy;
+  const review = new GithubPrReviewService({ stateStore: store, githubToken: "fixture", logger: {},
+    fetchImpl: async () => Response.json({ id: 42 }),
+    verifierService: { previewSubmission: () => ({ githubLookup }) } });
+  await review.runOnce();
+  const read = () => store.getMutationReceipt("github_pr_review_observation", "pr");
+  const initial = await read();
+  githubLookup = { status: "unavailable", reason: "github_api_404" };
+  for (let i = 0; i < 3; i++) await review.runOnce();
+  assert.equal((await read()).fingerprint, initial.fingerprint);
+  assert.equal((await review.getStatus()).waitingForMerge, 0);
+  githubLookup = healthy;
+  await review.runOnce();
+  assert.equal((await review.getStatus()).waitingForMerge, 1);
+  assert.equal((await read()).observedAt, initial.observedAt);
+  githubLookup = { status: "unavailable", reason: "github_api_410" };
+  await review.runOnce();
+  assert.equal((await read()).missingUpstream.runs, 1);
+});
+
+test("merged previews require review with hold and gone precedence", () => {
+  for (const previewOutcome of ["approved", "rejected", "disputed"]) {
+    const merged = { merged: true, previewOutcome };
+    assert.equal(githubReviewDisposition(merged), "operator_review");
+    const gone = { ...merged, missingUpstream: { runs: 3 } };
+    assert.equal(githubReviewDisposition(gone), "upstream_gone");
+    assert.equal(githubReviewDisposition({ ...gone, holdReason: "github_pr_self_merge_review" }), "human_review");
+  }
+  assert.equal(githubReviewDisposition(), "awaiting_evidence");
+  assert.equal(githubReviewDisposition({ upstreamState: "open", merged: false }), "waiting_for_merge");
+  assert.equal(githubReviewDisposition({ upstreamState: "closed", merged: false }), "operator_review");
+});
+
+test("merged claimant failures age once, refresh on body alone and settle only after correction", async t => {
+  const f = await liveFixture(undefined, true);
+  const settle = t.mock.method(f.verifier, "verifySubmission");
+  const read = () => f.store.getMutationReceipt("github_pr_review_observation", "pr");
+  Object.assign(f.upstream, { merged: true, body: "Closes #1. private-upstream" });
+  await f.review.runOnce();
+  const first = await read();
+  assert.equal(first.previewOutcome, "rejected");
+  assert.equal(first.previewReasonCode, "GITHUB_PR_EVIDENCE_INCOMPLETE");
+  assert.equal(first.workerAction, "claimant_line_missing");
+  const result = await f.verifier.getResult("pr");
+  assert.equal(result.status, "verifying");
+  assert.deepEqual(result.workerAction, { code: first.workerAction, acceptedLabels: AVERRAY_CLAIMANT_LABELS,
+    message: "Edit the pull request description to include one labelled line with the claimant wallet or claim session. The next review run will re-read it." });
+  for (const hours of [47, 49]) {
+    const now = new Date(Date.parse(submittedAt) + hours * 3600000);
+    const health = await createProductHealthSnapshotProvider({ stateStore: f.store, now: () => now, getRewardBankHealth: async () => ({}) })();
+    assert.equal(health.settlement.overdueReview, Number(hours > 48));
+    assert.equal((await f.review.getStatus(now)).overdueReview, Number(hours > 48));
+  }
+  await f.store.upsertMutationReceipt("github_pr_review_observation", "pr", { ...first, previewReasonCode: "OLD" });
+  await f.review.runOnce();
+  assert.equal((await read()).previewReasonCode, first.previewReasonCode);
+  f.upstream.body = "Closes #1. Averray claimant wallet: 0x" + "b".repeat(40);
+  await f.review.runOnce();
+  assert.equal((await read()).workerAction, "claimant_line_mismatched");
+  assert.equal((await f.verifier.getResult("pr")).workerAction.code, "claimant_line_mismatched");
+  assert.equal(settle.mock.callCount(), 0);
+  delete f.upstream.body;
+  await f.review.runOnce();
+  assert.equal((await read()).fingerprint, first.fingerprint);
+  assert.equal((await read()).workerAction, null);
+  assert.equal((await read()).previewOutcome, "approved");
+  await f.review.runOnce();
+  assert.equal(settle.mock.callCount(), 1);
+});
+
+test("no claimant instruction for optional binding, unreadable body or unavailable read after a missing line", async () => {
+  for (const required of [false, true]) {
+    let offline = false;
+    const f = await liveFixture(() => offline && new Response(null, { status: 503 }), required);
+    for (const body of ["Closes #1.", undefined, "Closes #1.", "offline"]) {
+      f.upstream.body = body;
+      offline = body === "offline";
+      await f.review.runOnce();
+      assert.equal("workerAction" in await f.verifier.getResult("pr"), required && Boolean(body) && !offline);
+    }
+  }
 });

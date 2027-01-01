@@ -74,8 +74,8 @@ export const useHumanWorkJobs = (since: number | null | undefined = null) => {
 export const useRecommendations = () => useApi("/jobs/recommendations");
 export const useJobDefinition = (id: string | null) =>
   useBoundedApi(id ? `/jobs/definition?jobId=${encodeURIComponent(id)}` : null);
-export const useJobPreflight = (id: string | null) =>
-  useBoundedApi(id ? `/jobs/preflight?jobId=${encodeURIComponent(id)}` : null);
+export const useJobPreflight = (id: string | null, onSuccess?: (data: unknown) => void) =>
+  useBoundedApi(id ? `/jobs/preflight?jobId=${encodeURIComponent(id)}` : null, { onSuccess });
 export const useJobEligibility = (id: string | null) =>
   useBoundedApi(id ? `/jobs/explain-eligibility?jobId=${encodeURIComponent(id)}` : null);
 export const useJobNetReward = (id: string | null) =>

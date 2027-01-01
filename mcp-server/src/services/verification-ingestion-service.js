@@ -41,6 +41,7 @@ export class VerificationIngestionService {
 
   async ingest(sessionId, verdict, {
     payoutTx = verdict?.payoutTx,
+    adminWallet = undefined,
     receiptContext = undefined
   } = {}) {
     const session = sessionId
@@ -50,7 +51,7 @@ export class VerificationIngestionService {
       return undefined;
     }
     assertSessionCanReceiveVerification(session);
-    this.logger.info?.(
+    if (!adminWallet) this.logger.info?.(
       { principal: "system:auto-verifier", sessionId: session.sessionId, jobId: session.jobId, outcome: verdict.outcome },
       "verification_ingest.autonomous"
     );
@@ -126,6 +127,12 @@ export class VerificationIngestionService {
       if (workReceipt?.receiptId) transitioned.workReceiptId = workReceipt.receiptId;
     }
     const updatedSession = await this.stateStore.upsertSession(transitioned);
+    if (adminWallet) {
+      this.logger.info?.({
+        event: "verification.reject_upstream_gone", adminWallet, sessionId, jobId: session.jobId,
+        reasonCode: verdict.reasonCode, reason: verdict.detail, outcome: verdict.outcome
+      }, "verification.reject_upstream_gone");
+    }
     const fundedJob = await this.stateStore.getFundedJob?.(updatedSession.jobId);
     await this.stateStore.upsertFundedJob?.(updateFundedJobFromSession(fundedJob, {
       session: updatedSession,

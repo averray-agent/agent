@@ -1,3 +1,4 @@
+import { listAlerts } from "./operator-activity-feed.js";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -123,6 +124,7 @@ function makeHarness(overrides = {}) {
       res.headers = headers;
     },
     service,
+    getProcessWarnings: overrides.getProcessWarnings,
     getCredentialsHealth: overrides.getCredentialsHealth,
     badgeReceiptSigner: overrides.badgeReceiptSigner,
     stateStore: overrides.stateStore ?? {
@@ -187,7 +189,7 @@ test("GET /health never signs or calls KMS and unused signers are not failures",
 
 test("GET /health is not degraded for an old open PR but is degraded for closed-unmerged or stalled merged approval", async () => {
   for (const [upstreamState, merged, previewOutcome, overdue] of [
-    ["open", false, "approved", false], ["closed", false, "rejected", true], ["closed", true, "approved", true]
+    ["open", false, "approved", false], ["closed", false, "rejected", true], ["closed", true, "approved", true], ["closed", true, "rejected", true]
   ]) {
     const store = new MemoryStateStore();
     await store.upsertSession({ sessionId: "pr", jobId: "pr", status: "submitted", submittedAt: "2026-09-01T00:00:00Z",
@@ -200,6 +202,7 @@ test("GET /health is not degraded for an old open PR but is degraded for closed-
     assert.equal(response.body.status, overdue ? "degraded" : "ok");
     assert.equal(response.body.settlement.waitingForMerge, overdue ? 0 : 1);
     assert.equal(response.body.settlement.overdueReview, overdue ? 1 : 0);
+    assert.doesNotMatch(JSON.stringify(response.body.warnings), /"sessionIds?"/);
   }
 });
 
@@ -712,4 +715,42 @@ test("metrics auth config defaults to fail-closed in production", () => {
     resolveMetricsAuthConfig({ NODE_ENV: "test" }),
     { metricsBearerToken: undefined, metricsAuthRequired: false }
   );
+});
+
+test("GET /health publishes only the missing upstream count even with prior closed evidence", async () => {
+  const store = new MemoryStateStore();
+  const sessionId = "private-session";
+  await store.upsertSession({ sessionId, wallet: "private-wallet", jobId: "private-job", status: "submitted",
+    submittedAt: "2026-09-01T00:00:00Z", jobSnapshot: buildJobSnapshot({ id: "private-job", verifierMode: "github_pr" }),
+    submission: { prUrl: "https://github.com/private-owner/private-repo/pull/10" } });
+  await store.upsertMutationReceipt("github_pr_review_observation", sessionId, { upstreamState: "closed", merged: false });
+  const review = new GithubPrReviewService({ stateStore: store, githubToken: "fixture", logger: {},
+    fetchImpl: async () => Response.json({ id: 1 }),
+    verifierService: { previewSubmission: () => ({ githubLookup: { status: "unavailable", reason: "github_api_404" } }) } });
+  for (let i = 0; i < 3; i++) await review.runOnce();
+  const { route, response } = makeHarness({ stateStore: store, service: { githubPrReview: review } });
+  await route({ request: { method: "GET" }, response, pathname: "/health" });
+  assert.equal(response.body.serviceHealth.components.githubUpstream.upstreamGoneCount, 1);
+  assert.doesNotMatch(JSON.stringify(response.body), /private-|github_pr_review_upstream_gone|github_pr_review_read_failures/u);
+});
+
+test("public health hides sampled wallets from every warning but preserves shared admin alert refs", async () => {
+  const ids = Array.from({ length: 50 }, (_, i) => "job-" + i + ":0x" + "1".repeat(40));
+  const safe = { code: "github_pr_review_overdue", message: "Review overdue", severity: "warning", count: 60, oldestAgeMs: 180000000 };
+  const review = { warnings: [{ ...safe, sessionId: ids[0], sessionIds: [...ids] }] };
+  const future = { code: "future_warning", count: 2, severity: "warning" };
+  const { route, response, service } = makeHarness({
+    service: { githubPrReview: { getStatus: async () => review }, listRecentSessions: async () => [] },
+    getProcessWarnings: () => [{ ...future, wallet: ids[0], sessionIds: ids, detail: { wallet: ids[0] },
+      note: "paid " + ids[1], message: ids[2] }]
+  });
+  await route({ request: { method: "GET" }, response, pathname: "/health" });
+  assert.equal(response.body.status, "degraded");
+  for (const expected of [safe, future]) {
+    assert.deepEqual(response.body.warnings.find(w => w.code === expected.code), expected);
+  }
+  assert.doesNotMatch(JSON.stringify(response.body.warnings), /0x[0-9a-fA-F]{40}/);
+  assert.deepEqual(review.warnings[0], { ...safe, sessionId: ids[0], sessionIds: ids });
+  const alerts = await listAlerts({ service, listPolicies: () => [], listDisputes: async () => [] });
+  assert.equal(alerts.find(a => a.code === safe.code).ref, ids[0]);
 });

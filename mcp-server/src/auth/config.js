@@ -103,6 +103,18 @@ export function loadAuthConfig(env = process.env) {
     throw new ConfigError("AUTH_DOMAIN must not be empty.");
   }
 
+  // This allow-list authorizes a sign-in identity, independently of CORS.
+  const origins = env.AUTH_SIWE_APP_ORIGINS?.trim() ?? "";
+  const siweAppOrigins = origins ? origins.split(",").map(entry => {
+    const origin = entry.trim();
+    const url = URL.canParse(origin) ? new URL(origin) : null;
+    if (!url || origin !== url.origin || origin.includes("*") ||
+        !(url.protocol === "https:" || (url.protocol === "http:" && url.hostname === "localhost"))) {
+      throw new ConfigError("AUTH_SIWE_APP_ORIGINS requires exact HTTPS origins without paths or wildcards (HTTP only on localhost).");
+    }
+    return { origin, host: url.host };
+  }) : [];
+
   const chainIdRaw = env.AUTH_CHAIN_ID ?? "0";
   const chainId = Number(chainIdRaw);
   if (!Number.isInteger(chainId) || chainId < 0) {
@@ -126,6 +138,7 @@ export function loadAuthConfig(env = process.env) {
     secrets,
     signingSecret: secrets[0],
     domain,
+    siweAppOrigins,
     chainId,
     tokenTtlSeconds,
     nonceTtlSeconds,

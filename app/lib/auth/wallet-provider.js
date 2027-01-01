@@ -4,7 +4,7 @@ export const HUB_CHAIN_ID = 420420419;
 export const HUB_CHAIN_REFERENCE = `eip155:${HUB_CHAIN_ID}`;
 export const WALLET_PROVIDER_STORAGE_KEY = "averray:wallet-provider:v1";
 
-const REQUIRED_METHODS = [
+const OPTIONAL_METHODS = [
   "eth_accounts",
   "eth_requestAccounts",
   "eth_chainId",
@@ -13,7 +13,7 @@ const REQUIRED_METHODS = [
   "wallet_addEthereumChain",
   "wallet_switchEthereumChain",
 ];
-const REQUIRED_EVENTS = ["accountsChanged", "chainChanged"];
+const OPTIONAL_EVENTS = ["accountsChanged", "chainChanged"];
 const DEFAULT_PAIRING_LIFETIME_MS = 5 * 60 * 1_000;
 
 export class WalletUnavailableError extends Error {
@@ -120,16 +120,49 @@ function pairingExpiryFromUri(uri, now) {
   }
 }
 
-function approvedChains(provider) {
-  const namespaces = provider?.session?.namespaces;
-  if (!namespaces || typeof namespaces !== "object") return [];
-  return Object.values(namespaces).flatMap((namespace) => {
-    const chains = Array.isArray(namespace?.chains) ? namespace.chains : [];
-    const accountChains = Array.isArray(namespace?.accounts)
-      ? namespace.accounts.map((account) => String(account).split(":").slice(0, 2).join(":"))
-      : [];
-    return [...chains, ...accountChains];
-  });
+const OPTIONAL_CHAINS = [HUB_CHAIN_ID, 1];
+const pairedProviders = new WeakSet();
+const SIGN_ONLY = "This connection can sign in but can't send transactions on Polkadot Hub. Add the Polkadot Hub network in your wallet and connect again, or use a browser wallet.";
+
+function approvedAccounts(provider) {
+  return Object.entries(provider.session?.namespaces ?? {}).flatMap(([key, namespace]) =>
+    (namespace.accounts ?? []).filter(account => /^eip155:[0-9]+:0x[0-9a-fA-F]{40}$/u.test(account)
+      && (key === "eip155" || account.startsWith(key + ":"))).map(account => ({ account, namespace })));
+}
+
+async function selectSessionAccount(provider) {
+  const approved = approvedAccounts(provider);
+  const selected = approved.find(({ account }) => account.startsWith(HUB_CHAIN_REFERENCE + ":")) ?? approved[0];
+  if (!selected) throw new WalletUnavailableError("No EVM account was approved. Reconnect and select an Ethereum or Polkadot Hub account.");
+  const [, id] = selected.account.split(":");
+  const chain = `eip155:${id}`;
+  // In 2.19.1 the signer owns eth_chainId, while EthereumProvider routes
+  // requests and filters accounts using its own first-approved chain.
+  provider.signer?.setDefaultChain?.(chain);
+  if (Number(provider.chainId) !== Number(id)) provider.setChainIds?.([chain]);
+  provider.setAccounts?.(approved.map(({ account }) => account));
+  const accounts = await provider.request({ method: "eth_accounts" });
+  const account = firstAccount(provider, accounts);
+  if (!account || !approved.some(entry => entry.account.toLowerCase() === `${chain}:${account.toLowerCase()}`)) {
+    throw new WalletUnavailableError("No approved account is active. Reconnect your wallet.");
+  }
+  return account;
+}
+
+export async function assertWalletCanSend(provider, targetChain = HUB_CHAIN_ID) {
+  if (!pairedProviders.has(provider) && !provider.session && !provider.isWalletConnect) return;
+  const allowed = approvedAccounts(provider).some(({ account, namespace }) =>
+    account.startsWith(HUB_CHAIN_REFERENCE + ":") && namespace.methods?.includes("eth_sendTransaction"));
+  // A mobile wallet can announce its current network after pairing or restore.
+  if (allowed && targetChain === HUB_CHAIN_ID &&
+      provider.chainId != null && Number(provider.chainId) !== HUB_CHAIN_ID) {
+    await selectSessionAccount(provider);
+  }
+  if (!allowed || targetChain !== HUB_CHAIN_ID ||
+      (provider.chainId != null && Number(provider.chainId) !== HUB_CHAIN_ID) ||
+      Number(await provider.request({ method: "eth_chainId" })) !== HUB_CHAIN_ID) {
+    throw new WalletUnavailableError(SIGN_ONLY);
+  }
 }
 
 function firstAccount(provider, requestedAccounts) {
@@ -251,19 +284,13 @@ export function createWalletProviderController({
     });
   }
 
-  function assertRequiredWalletConnectChain(provider) {
-    if (!approvedChains(provider).includes(HUB_CHAIN_REFERENCE)) {
-      throw new WalletChainRefusedError();
-    }
-  }
-
   async function initWalletConnect() {
     if (!walletConnectEnabled || !projectId) throw new WalletConnectDisabledError();
-    return createWalletConnectProvider({
+    const provider = await createWalletConnectProvider({
       projectId,
-      chains: [HUB_CHAIN_ID],
-      methods: REQUIRED_METHODS,
-      events: REQUIRED_EVENTS,
+      optionalChains: OPTIONAL_CHAINS,
+      optionalMethods: OPTIONAL_METHODS,
+      optionalEvents: OPTIONAL_EVENTS,
       showQrModal: false,
       metadata: {
         name: "Averray",
@@ -272,6 +299,8 @@ export function createWalletProviderController({
         icons: ["https://averray.com/favicon.svg"],
       },
     });
+    pairedProviders.add(provider);
+    return provider;
   }
 
   async function connectInjected() {
@@ -318,19 +347,16 @@ export function createWalletProviderController({
         emit({ status: "pairing", pairingUri: uri, pairingExpiresAt: expiresAt });
       });
 
-      if (!provider.connected) {
+      if (!provider.session) {
         await Promise.race([
-          provider.connect({ chains: [HUB_CHAIN_ID] }),
+          provider.connect({ optionalChains: OPTIONAL_CHAINS }),
           pairingFailure,
         ]);
       }
       clearPairingTimer();
       rejectPendingPairing = null;
       pendingProvider = null;
-      assertRequiredWalletConnectChain(provider);
-      const accounts = await provider.request({ method: "eth_accounts" });
-      const account = firstAccount(provider, accounts);
-      if (!account) throw new WalletUnavailableError("The paired wallet returned no account. Unlock it and retry.");
+      const account = await selectSessionAccount(provider);
       activeProvider = provider;
       activeKind = "walletconnect";
       writeSelection(storage(), activeKind);
@@ -360,6 +386,7 @@ export function createWalletProviderController({
       }
       const error = isChainRefusal(cause) ? new WalletChainRefusedError() : asError(cause);
       emit({
+        pairingUri: null, pairingExpiresAt: null,
         status: error instanceof WalletChainRefusedError ? "chain_refused" : "error",
         errorCode: error.code ?? "wallet_connection_failed",
         errorMessage: error.message,
@@ -382,14 +409,11 @@ export function createWalletProviderController({
       emit({ status: "restoring", kind: "walletconnect", errorCode: null, errorMessage: null });
       try {
         const provider = await initWalletConnect();
-        if (!provider.connected || !provider.session) {
+        if (!provider.session) {
           emit({ status: "idle", kind: "walletconnect" });
           return null;
         }
-        assertRequiredWalletConnectChain(provider);
-        const accounts = await provider.request({ method: "eth_accounts" });
-        const account = firstAccount(provider, accounts);
-        if (!account) return null;
+        const account = await selectSessionAccount(provider);
         activeProvider = provider;
         activeKind = "walletconnect";
         attachProviderEvents(provider, activeKind);
@@ -461,6 +485,7 @@ export function createWalletProviderController({
 
   async function sendTransaction(transaction) {
     const active = await getActive();
+    await assertWalletCanSend(active.provider);
     return active.provider.request({ method: "eth_sendTransaction", params: [transaction] });
   }
 

@@ -39,6 +39,13 @@ export function createVerifierRoutes({
       return true;
     }
 
+    if (request.method === "POST" && pathname === "/admin/verifier/reject-upstream-gone") {
+      const auth = await authenticateVerifierRun(request, url, "admin");
+      const payload = await readJsonBody(request);
+      respond(response, 200, await verifierService.rejectUpstreamGone(payload, auth.wallet));
+      return true;
+    }
+
     if (request.method === "POST" && pathname === "/verifier/replay") {
       await authenticateVerifierRun(request, url);
       const payload = await readJsonBody(request);

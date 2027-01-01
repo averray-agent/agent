@@ -488,3 +488,121 @@ test("ROLE_REQUIREMENTS exposes autonomy unlock thresholds", () => {
   assert.equal(summarizeRoleGate("curator", { skill: 75 }).unlocked, true);
   assert.deepEqual(summarizeRoleGate("verifier", { skill: 225 }).missing, { skill: 75 });
 });
+
+test("admin lifecycle creates a durable retirement without publishing a definition", async () => {
+  const { id } = await import("ethers");
+  const { retirementFor } = await import("../../../scripts/ops/signer-cleanup.mjs");
+  const { createAdminJobsRoutes } = await import("../protocols/http/admin-jobs-routes.js");
+  const { createAuthMiddleware } = await import("../auth/middleware.js");
+  const input = toPlatformJob(DURABLE_ISSUE);
+  const hash = id(input.id);
+  for (const jobId of [input.id, hash]) {
+    const store = new MemoryStateStore();
+    const service = durableCatalogue(store);
+    const logs = [];
+    service.logger = { info: fields => logs.push(fields) };
+    const adminWallet = "0x" + "a".repeat(40);
+    const payload = { action: "archive", tombstone: true, reason: "retire", jobId: jobId.toUpperCase() };
+    const post = async (authMiddleware = async (_, __, opts) => {
+      assert.equal(opts.requireRole, "admin");
+      return { wallet: adminWallet };
+    }) => {
+      let result;
+      const route = createAdminJobsRoutes({ service, authMiddleware, rateLimitConfig: {}, enforceLimit() {},
+        readJsonBody: async () => payload, respond(_, status, body) { result = { status, body }; } });
+      const url = new URL("https://example.test/admin/jobs/lifecycle");
+      await route({ request: { method: "POST", headers: {} }, response: {}, url, pathname: url.pathname });
+      return result;
+    };
+    await assert.rejects(post(createAuthMiddleware({ authConfig: { strict: true }, stateStore: store })), { statusCode: 401 });
+    assert.deepEqual(await store.listCatalogueMutations(), []);
+    payload.tombstone = "true";
+    await assert.rejects(post(), { code: "job_not_found" });
+    assert.deepEqual(await store.listCatalogueMutations(), []);
+    payload.tombstone = true;
+    const first = await post();
+    assert.equal(first.status, 200);
+    const record = first.body.job;
+    assert.deepEqual(record, { schemaVersion: 1, jobId, lifecycle: {
+      status: "archived", reason: "retire", archivedAt: new Date(record.lifecycle.archivedAt).toISOString() } });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.deepEqual((await post()).body.job, record);
+    assert.deepEqual(logs, [{ jobId, reason: "retire", adminWallet }]);
+    const restarted = durableCatalogue(store);
+    assert.equal((await restarted.hydrateCatalogue()).tombstones, 1);
+    assert.deepEqual(restarted.catalogueMutations.records.get(jobId), record);
+    assert.equal(retirementFor(await store.listCatalogueMutations(), hash), true);
+    await assert.rejects(upsertScheduledIngestedJob(restarted, input), { code: "catalogue_job_retired" });
+    await assert.rejects(restarted.catalogueMutations.commitIngest(input), { code: "catalogue_job_retired" });
+    assert.deepEqual(await store.listCatalogueMutations(), [record]);
+    for (const key of new Set([jobId, input.id])) {
+      assert.equal(restarted.listJobs().some(job => job.id === key), false);
+      await assert.rejects(restarted.claimJob(adminWallet, key, "http", "test"), { code: "job_not_found" });
+    }
+  }
+});
+
+test("unknown lifecycle requires an explicit archive tombstone with valid id and bounded reason", async () => {
+  const service = durableCatalogue();
+  const patch = { action: "archive", reason: "retire", tombstone: true };
+  for (const change of [{ tombstone: undefined }, { tombstone: "true" }, { action: "pause" }, { action: "open" },
+    { status: "open" }, { status: "paused" }]) {
+    await assert.rejects(service.updateJobLifecycle("unknown", { ...patch, ...change }), { code: "job_not_found" });
+  }
+  for (const reason of [undefined, "", "  ", 3, "a".repeat(501)]) {
+    await assert.rejects(service.updateJobLifecycle("unknown", { ...patch, reason }), { code: "invalid_request" });
+  }
+  for (const key of ["!!!", "0x123", "0x" + "z".repeat(64), "0x" + "a".repeat(65)]) {
+    await assert.rejects(service.updateJobLifecycle(key, patch), { code: "invalid_request" });
+  }
+  const live = service.jobs[0].id;
+  assert.equal((await service.updateJobLifecycle(live, { action: "pause", tombstone: true })).lifecycle.status, "paused");
+  assert.equal((await service.updateJobLifecycle("Old listing", { ...patch, reason: "x".repeat(500) })).jobId, "old-listing");
+});
+
+test("a seed returning on restart cannot bypass its chain retirement", async () => {
+  const { id } = await import("ethers");
+  const store = new MemoryStateStore();
+  const jobId = BASE_JOB.id;
+  const empty = new PlatformService([], new Map(), new Map(), new Map(), undefined, store);
+  await empty.updateJobLifecycle(id(jobId), { action: "archive", tombstone: true, reason: "gone" });
+  const restarted = new PlatformService([structuredClone(BASE_JOB)], new Map(), new Map(), new Map(), undefined, store);
+  assert.equal(restarted.getJobDefinition(jobId).lifecycle.status, "open");
+  assert.ok(restarted.listJobs().some(job => job.id === jobId));
+  await restarted.hydrateCatalogue();
+  assert.equal(restarted.getJobDefinition(jobId).lifecycle.status, "archived");
+  assert.equal(restarted.listJobs().some(job => job.id === jobId), false);
+});
+
+test("a live or stored open definition cannot be retired by its chain hash", async () => {
+  const { id } = await import("ethers");
+  const { retirementFor } = await import("../../../scripts/ops/signer-cleanup.mjs");
+  const store = new MemoryStateStore();
+  const service = new PlatformService([structuredClone(BASE_JOB)], new Map(), new Map(), new Map(), undefined, store);
+  const jobId = BASE_JOB.id;
+  const hash = id(jobId);
+  const patch = { action: "archive", tombstone: true, reason: "cleanup" };
+  const refuse = async () => {
+    const before = structuredClone(await store.listCatalogueMutations());
+    await assert.rejects(service.updateJobLifecycle(hash.toUpperCase(), patch), {
+      statusCode: 409, code: "catalogue_job_known", details: { jobId }, message: new RegExp(jobId)
+    });
+    const records = await store.listCatalogueMutations();
+    assert.deepEqual(records, before);
+    assert.equal(retirementFor(records, hash), false);
+  };
+  assert.equal(service.getJobDefinition(jobId).lifecycle.status, "open");
+  await refuse();
+  assert.ok(service.listJobs().some(job => job.id === jobId));
+  await service.catalogueMutations.persistOperator(service.getJobDefinition(jobId));
+  service.jobCatalogService.removeJob(jobId);
+  assert.ok(!service.listJobs().some(job => job.id === jobId));
+  await refuse();
+
+  // A stored definition follows ordinary lifecycle handling even if unloaded.
+  await service.updateJobLifecycle(jobId, patch);
+  const [record] = await store.listCatalogueMutations();
+  assert.equal(record.definition.id, jobId);
+  assert.equal(record.definition.lifecycle.status, "archived");
+  assert.equal(retirementFor([record], hash), true);
+});

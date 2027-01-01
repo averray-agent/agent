@@ -1,3 +1,4 @@
+import { toPublicHealthWarnings } from "../../core/public-health-warnings.js";
 import { timingSafeEqual } from "node:crypto";
 
 import { getMutationBackendStatus } from "../../core/mutation-backend.js";
@@ -162,7 +163,9 @@ export function createOperationalRoutes({
         stateStoreHealth: storeHealth,
         authConfig,
         submittedJobAutoVerifierHealth,
-        githubUpstreamHealth: githubPrReviewStatus?.githubUpstream
+        githubUpstreamHealth: githubPrReviewStatus?.upstreamGone
+          ? { ...githubPrReviewStatus.githubUpstream, upstreamGoneCount: githubPrReviewStatus.upstreamGone.length }
+          : githubPrReviewStatus?.githubUpstream
           ?? { ok: false, lastSuccessAt: null, lastError: "github_not_configured" }
       });
       const capabilityHealth = resolveCapabilityHealth({
@@ -182,7 +185,9 @@ export function createOperationalRoutes({
         ...buildOnboardingInventoryWarnings(productHealth.onboarding),
         ...buildSubmittedJobAutoVerifierWarnings(submittedJobAutoVerifierHealth),
         ...buildLockedTierWarnings(lockedTierHealth),
-        ...(githubPrReviewStatus?.warnings ?? []),
+        ...(githubPrReviewStatus?.warnings ?? [])
+          .filter((warning) => warning.code !== "github_pr_review_upstream_gone")
+          .map(({ sessionId, sessionIds, ...warning }) => warning),
         ...(githubAuthors?.warnings ?? []),
         ...(service.receiptSignatureBackfill?.verify?.missing > 0 ? [{
           code: "verify_receipt_backfill_missing",
@@ -208,7 +213,7 @@ export function createOperationalRoutes({
         ...productHealth,
         // Structured, codeable warnings derived from capability and
         // correctness health without changing API-process liveness.
-        warnings,
+        warnings: toPublicHealthWarnings(warnings),
         components: {
           stateStore: storeHealth,
           blockchain: chainHealth,

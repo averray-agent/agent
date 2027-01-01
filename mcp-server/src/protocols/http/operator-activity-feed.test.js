@@ -242,3 +242,14 @@ test("createOperatorActivityFeed wires alert and audit dependencies", async () =
   assert.equal((await feed.listAuditEvents(5))[0].action, "session.claimed");
   assert.equal((await feed.listAlerts(5))[0].id, "alert-session-session-1");
 });
+
+test("missing upstream alert links the first session without claiming an overdue review", async () => {
+  const [alert] = await listAlerts({ listDisputes: async () => [], listPolicies: () => [], service: {
+    listRecentSessions: async () => [], githubPrReview: { getStatus: async () => ({ warnings: [
+      { code: "github_pr_review_upstream_gone", count: 2, sessionIds: ["first", "second"] }
+    ] }) }
+  } });
+  assert.equal(alert.ref, "first");
+  assert.match(alert.body, /2 submitted reviews/u);
+  assert.doesNotMatch(alert.title, /overdue/u);
+});

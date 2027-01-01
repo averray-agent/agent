@@ -777,6 +777,30 @@ test("loadGithubIssueIngestionConfig parses env knobs safely", () => {
   assert.equal(config.openPrCap, 4);
   assert.equal(config.scanRepoPolicies, true);
   assert.ok(config.denylistRepos.includes("example/project"));
+  assert.ok(config.denylistRepos.includes("palavido-dev/*"));
   assert.deepEqual(config.queries, ["q1", "q2"]);
   assert.equal(config.githubToken, "ghp_test");
+});
+
+test("loadGithubIssueIngestionConfig keeps owner-wildcard maintainer denylist entries", () => {
+  const config = loadGithubIssueIngestionConfig({
+    MAINTAINER_DENYLIST_REPOS: "palavido-dev/*,example/project"
+  });
+  assert.ok(config.denylistRepos.includes("palavido-dev/*"));
+  assert.ok(config.denylistRepos.includes("example/project"));
+});
+
+test("denylisted GitHub listings are archived on the next scheduler tick", async () => {
+  const { job, platform, scheduler } = retirementFixture({
+    queries: [],
+    denylistRepos: ["palavido-dev/*"]
+  });
+  platform.jobs[0] = {
+    ...job,
+    source: { type: "github_issue", repo: "palavido-dev/gratis-gis", issueNumber: 1344 }
+  };
+  const summary = await scheduler.runOnce();
+  assert.equal(summary.retiredCount, 1);
+  assert.equal(platform.getJobDefinition(job.id).lifecycle.status, "archived");
+  assert.equal(platform.listJobs().length, 0);
 });

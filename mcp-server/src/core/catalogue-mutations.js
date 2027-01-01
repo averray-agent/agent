@@ -1,4 +1,5 @@
-import { ConflictError } from "./errors.js";
+import { id as chainId } from "ethers";
+import { ConflictError, ValidationError } from "./errors.js";
 
 // Single-backend write-through journal, like the policy/overlay stores. Seed
 // definitions are reproducible; ingested search results are not. Persist their
@@ -27,8 +28,12 @@ export class CatalogueMutations {
         // doing so can restamp lifecycle dates or change committed terms.
         this.catalogue.restoreJob(record.definition);
       }
-      const job = this.catalogue.jobs.find(({ id }) => id === record.jobId);
-      if (job && record.lifecycle) job.lifecycle = structuredClone(record.lifecycle);
+    }
+    // Apply chain-id retirements after all definitions, independent of storage order.
+    for (const job of this.catalogue.jobs) {
+      const chain = this.records.get(chainId(job.id));
+      const record = isRetired(chain) ? chain : this.records.get(job.id);
+      if (record?.lifecycle) job.lifecycle = structuredClone(record.lifecycle);
     }
     return { operatorDefinitions: records.filter(({ definition, origin }) => definition && origin === "operator").length,
       ingestedDefinitions: records.filter(({ definition, origin }) => definition && origin === "ingest").length,
@@ -39,8 +44,9 @@ export class CatalogueMutations {
   assertCanIngest(input) {
     const id = this.catalogue.normalizeId(input.id);
     const sourceKey = upstreamKey(input);
+    const hash = chainId(id);
     const retired = [...this.records.values()].find((record) => isRetired(record)
-      && (record.jobId === id || (sourceKey && record.sourceKey === sourceKey)));
+      && (record.jobId === id || record.jobId === hash || (sourceKey && record.sourceKey === sourceKey)));
     if (retired) throw new ConflictError("Catalogue retirement requires an explicit operator reopen.",
       "catalogue_job_retired", { jobId: id, retiredJobId: retired.jobId });
   }
@@ -89,11 +95,35 @@ export class CatalogueMutations {
     });
   }
 
-  updateLifecycle(jobId, patch) {
+  updateLifecycle(jobId, patch, audit) {
     return this.serialize(async () => {
       const id = this.catalogue.normalizeId(jobId);
       const previous = this.records.get(id);
       const job = this.catalogue.jobs.find((entry) => entry.id === id);
+      // A hash-only retirement must never certify a known listing for cleanup.
+      if (patch?.tombstone === true && /^0x[0-9a-f]{64}$/.test(id)) {
+        const catalogueId = this.catalogue.jobs.find(entry => chainId(entry.id) === id)?.id
+          ?? [...this.records.values()].find(record => record.definition && chainId(record.jobId) === id)?.jobId;
+        if (catalogueId) {
+          throw new ConflictError(`Archive catalogue job ${catalogueId} by its catalogue id.`,
+            "catalogue_job_known", { jobId: catalogueId });
+        }
+      }
+      if (!job && patch?.tombstone === true && !previous?.definition) {
+        if (patch.action !== "archive" || (patch.status !== undefined && patch.status !== "archived")) {
+          this.catalogue.requireJob(id);
+        }
+        const reason = typeof patch.reason === "string" ? patch.reason.trim() : "";
+        if (!reason || reason.length > 500) throw new ValidationError("A retirement reason of 1–500 characters is required.");
+        if (!id || (/^0x/i.test(id) && !/^0x[0-9a-f]{64}$/i.test(jobId.trim()))) {
+          throw new ValidationError("Expected a catalogue id or a 32-byte chain id.");
+        }
+        if (previous?.lifecycle?.status === "archived") return structuredClone(previous);
+        const lifecycle = { status: "archived", archivedAt: new Date().toISOString(), reason };
+        const record = await this.write({ ...previous, schemaVersion: 1, jobId: id, lifecycle });
+        audit?.({ jobId: id, reason });
+        return record;
+      }
       // Tombstones for reproducible rows have no definition after restart.
       // Reopening such a row changes only its override; ingest supplies terms.
       const scratch = job ?? (previous && { id, lifecycle: previous.lifecycle });
@@ -124,7 +154,7 @@ export class CatalogueMutations {
 }
 
 function isRetired(record) {
-  return ["archived", "paused"].includes(record.lifecycle?.status);
+  return ["archived", "paused"].includes(record?.lifecycle?.status);
 }
 
 function upstreamKey(job) {

@@ -70,14 +70,16 @@ export async function listAuditEvents({
       }));
     }
     if (session.verification || session.verificationSummary) {
+      const gone = (session.verification ?? session.verificationSummary).reasonCode === "GITHUB_PR_UPSTREAM_GONE";
       events.push(auditEvent({
         id: `audit-${session.sessionId}-verified`,
         at: session.verifiedAt ?? session.updatedAt,
         source: "operator",
         category: "verifier",
-        action: "verification.resolved",
-        actor: auditActor("verifier", compactWallet(defaultVerifierAddress), "blue"),
-        summary: `Verifier resolved ${session.jobId} as ${session.status}.`,
+        action: gone ? "verification.reject_upstream_gone" : "verification.resolved",
+        actor: gone ? auditActor("admin") : auditActor("verifier", compactWallet(defaultVerifierAddress), "blue"),
+        summary: gone ? `Admin rejected ${session.jobId} (GITHUB_PR_UPSTREAM_GONE).`
+          : `Verifier resolved ${session.jobId} as ${session.status}.`,
         target: session.sessionId,
         tone: session.status === "disputed" ? "warn" : "accent",
         link: { label: "Open receipt ->", href: "/receipts" },
@@ -184,6 +186,13 @@ export async function listAlerts({
   const alerts = [];
   const review = await service.githubPrReview?.getStatus?.();
   for (const warning of review?.warnings ?? []) {
+    if (warning.code === "github_pr_review_upstream_gone") {
+      alerts.push({ id: warning.code, code: warning.code, severity: "warning", tone: "warn",
+        title: "GitHub PRs missing upstream", ref: warning.sessionIds[0],
+        body: `${warning.count} submitted reviews require an operator decision.`,
+        ctaLabel: "Open runs ->", ctaHref: "/runs" });
+      continue;
+    }
     if (warning.code === "github_pr_review_read_failures") {
       alerts.push({ id: warning.code, code: warning.code, severity: "warning", tone: "warn",
         title: "GitHub PR review reads failing",
