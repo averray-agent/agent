@@ -1,4 +1,9 @@
 [profile.default]
+# Production artifacts come only from contracts/. The NOT FOR DEPLOY prototype
+# lives under test/prototypes. Foundry's `--skip test` alias only skips *.t.sol,
+# so the prototype source is listed in skip to keep `forge build --skip test`
+# and the D-03 source-drift gate from compiling it. `forge test` still builds
+# it through the prototype test import.
 src = "contracts"
 test = "test"
 solc = "0.8.24"
@@ -8,3 +13,4 @@ via_ir = true
 sizes = true
 additional_compiler_profiles = [{ name = "escrow-size", optimizer_runs = 1 }]
 compilation_restrictions = [{ paths = "contracts/EscrowCore.sol", optimizer_runs = 1 }]
+skip = ["test/prototypes/AverrayDelegator.sol"]
