@@ -26,6 +26,8 @@ export interface WalletProviderSnapshot {
   pairingUri: string | null;
   pairingExpiresAt: number | null;
   sessionExpiresAt: number | null;
+  browserWallets: { uuid: string; rdns: string; name: string; icon: string | null }[];
+  missingWallet: boolean;
   injectedAvailable: boolean;
   walletConnectAvailable: boolean;
   errorCode: string | null;
@@ -53,7 +55,7 @@ export declare function createWalletProviderController(options?: Record<string, 
   subscribe(listener: (snapshot: WalletProviderSnapshot) => void): () => void;
   getSnapshot(): WalletProviderSnapshot;
   inspect(): WalletProviderSnapshot;
-  connect(kind?: WalletProviderKind): Promise<ActiveWalletProvider>;
+  connect(kind?: WalletProviderKind, uuid?: string): Promise<ActiveWalletProvider>;
   restore(): Promise<ActiveWalletProvider | null>;
   getActive(): Promise<ActiveWalletProvider>;
   cancelPairing(): Promise<void>;
@@ -64,7 +66,8 @@ export declare function createWalletProviderController(options?: Record<string, 
 export declare const subscribeWalletProvider: (listener: (snapshot: WalletProviderSnapshot) => void) => () => void;
 export declare const getWalletProviderSnapshot: () => WalletProviderSnapshot;
 export declare const inspectWalletProviders: () => WalletProviderSnapshot;
-export declare const connectWallet: (kind?: WalletProviderKind) => Promise<ActiveWalletProvider>;
+export declare const walletRevision: () => number;
+export declare const connectWallet: (kind?: WalletProviderKind, uuid?: string) => Promise<ActiveWalletProvider>;
 export declare const restoreWalletProvider: () => Promise<ActiveWalletProvider | null>;
 export declare const getActiveWalletProvider: () => Promise<ActiveWalletProvider>;
 export declare const cancelWalletPairing: () => Promise<void>;

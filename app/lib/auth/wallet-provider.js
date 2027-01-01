@@ -79,19 +79,19 @@ function safeParseSelection(storage) {
   try {
     const value = JSON.parse(storage.getItem(WALLET_PROVIDER_STORAGE_KEY) ?? "null");
     if (value?.version !== 1 || !["injected", "walletconnect"].includes(value.kind)) return null;
-    return value.kind;
+    return value;
   } catch {
     return null;
   }
 }
 
-function writeSelection(storage, kind) {
+function writeSelection(storage, kind, rdns) {
   if (!storage) return;
   if (!kind) {
     storage.removeItem(WALLET_PROVIDER_STORAGE_KEY);
     return;
   }
-  storage.setItem(WALLET_PROVIDER_STORAGE_KEY, JSON.stringify({ version: 1, kind }));
+  storage.setItem(WALLET_PROVIDER_STORAGE_KEY, JSON.stringify({ version: 1, kind, rdns }));
 }
 
 function asError(value) {
@@ -197,6 +197,10 @@ export function createWalletProviderController({
   cancelSchedule = clearTimeout,
 } = {}) {
   const listeners = new Set();
+  const announced = new Map();
+  let discovering = false;
+  let revision = 0;
+  let detach = () => {};
   let activeProvider = null;
   let activeKind = null;
   let pendingProvider = null;
@@ -214,6 +218,8 @@ export function createWalletProviderController({
     pairingExpiresAt: null,
     sessionExpiresAt: null,
     injectedAvailable: false,
+    browserWallets: [],
+    missingWallet: false,
     walletConnectAvailable: Boolean(walletConnectEnabled && projectId),
     errorCode: null,
     errorMessage: null,
@@ -225,11 +231,32 @@ export function createWalletProviderController({
   }
 
   function inspect() {
-    const hasInjected = Boolean(injectedProvider(currentWindow()));
+    const win = currentWindow();
+    if (!discovering && win?.addEventListener) {
+      discovering = true;
+      win.addEventListener("eip6963:announceProvider", ({ detail }) => {
+        const { info, provider } = detail ?? {};
+        if (!info || typeof provider?.request !== "function" ||
+            ![info.uuid, info.rdns, info.name].every(value => typeof value === "string" && value.trim()) ||
+            announced.has(info.uuid)) return;
+        announced.set(info.uuid, {
+          provider, uuid: info.uuid, rdns: info.rdns, name: info.name.slice(0, 64),
+          icon: typeof info.icon === "string" && info.icon.startsWith("data:image/") ? info.icon : null,
+        });
+        inspect();
+      });
+      win.dispatchEvent(new win.Event("eip6963:requestProvider"));
+    }
+    const browserWallets = Array.from(announced.values(), ({ provider, ...info }) => info);
+    const remembered = safeParseSelection(storage())?.rdns;
+    const matches = browserWallets.filter(item => item.rdns === remembered);
+    const hasInjected = browserWallets.length > 0 || Boolean(injectedProvider(win));
     const hasWalletConnect = Boolean(walletConnectEnabled && projectId);
     emit({
       availability: hasInjected || hasWalletConnect ? "available" : "unavailable",
       injectedAvailable: hasInjected,
+      browserWallets,
+      missingWallet: Boolean(remembered && matches.length !== 1),
       walletConnectAvailable: hasWalletConnect,
     });
     return state;
@@ -247,6 +274,8 @@ export function createWalletProviderController({
 
   function markWalletSessionExpired() {
     clearSessionTimer();
+    revision++;
+    detach();
     activeProvider = null;
     emit({
       status: "session_expired",
@@ -270,15 +299,24 @@ export function createWalletProviderController({
   }
 
   function attachProviderEvents(provider, kind) {
-    if (typeof provider?.on !== "function") return;
-    provider.on("accountsChanged", (accounts) => {
-      emit({ account: firstAccount(provider, accounts) });
+    detach();
+    const removals = [];
+    detach = () => removals.splice(0).forEach(remove => remove());
+    function on(event, callback) {
+      const listener = value => { if (provider === activeProvider) callback(value); };
+      provider.on?.(event, listener);
+      removals.push(() => (provider.removeListener ?? provider.off)?.call(provider, event, listener));
+    }
+    on("accountsChanged", (accounts) => {
+      const account = firstAccount(provider, accounts);
+      if (account !== state.account) revision++;
+      emit({ account });
     });
     if (kind !== "walletconnect") return;
-    provider.on("session_delete", () => {
+    on("session_delete", () => {
       if (!explicitDisconnect) markWalletSessionExpired();
     });
-    provider.on("disconnect", () => {
+    on("disconnect", () => {
       if (explicitDisconnect) return;
       markWalletSessionExpired();
     });
@@ -303,25 +341,37 @@ export function createWalletProviderController({
     return provider;
   }
 
-  async function connectInjected() {
-    const provider = injectedProvider(currentWindow());
+  async function connectInjected(uuid) {
+    const { browserWallets, missingWallet } = inspect();
+    const rdns = safeParseSelection(storage())?.rdns;
+    const selected = uuid !== undefined ? announced.get(uuid)
+      : rdns ? Array.from(announced.values()).find(item => item.rdns === rdns)
+      : browserWallets.length === 1 ? announced.values().next().value : null;
+    if ((uuid === undefined && missingWallet) || (!selected && (announced.size || uuid))) {
+      throw new WalletUnavailableError("Choose a browser wallet before continuing.");
+    }
+    const provider = selected?.provider ?? injectedProvider(currentWindow());
     if (!provider) {
       inspect();
       throw new WalletUnavailableError("No browser wallet provider was detected. Install or open a wallet browser and retry.");
     }
+    const attempt = ++revision;
     emit({ status: "connecting", kind: "injected", errorCode: null, errorMessage: null });
     const accounts = await provider.request({ method: "eth_requestAccounts" });
+    if (attempt !== revision) throw new WalletPairingCancelledError();
     const account = firstAccount(provider, accounts);
     if (!account) throw new WalletUnavailableError("The browser wallet returned no account. Unlock it and retry.");
+    clearSessionTimer();
     activeProvider = provider;
     activeKind = "injected";
     attachProviderEvents(provider, activeKind);
-    writeSelection(storage(), activeKind);
-    emit({ status: "connected", kind: activeKind, account });
+    writeSelection(storage(), activeKind, selected?.rdns);
+    emit({ status: "connected", kind: activeKind, account, missingWallet: false, sessionExpiresAt: null });
     return { kind: activeKind, provider, account };
   }
 
   async function connectWalletConnect() {
+    const attempt = ++revision;
     emit({
       status: "connecting",
       kind: "walletconnect",
@@ -332,12 +382,13 @@ export function createWalletProviderController({
     });
     try {
       const provider = await initWalletConnect();
+      if (attempt !== revision) throw new WalletPairingCancelledError();
       pendingProvider = provider;
-      attachProviderEvents(provider, "walletconnect");
       const pairingFailure = new Promise((_, reject) => {
         rejectPendingPairing = reject;
       });
-      provider.on?.("display_uri", (uri) => {
+      const display = (uri) => {
+        if (attempt !== revision || provider !== pendingProvider) return;
         const expiresAt = pairingExpiryFromUri(uri, now);
         clearPairingTimer();
         pairingTimer = schedule(() => {
@@ -345,20 +396,24 @@ export function createWalletProviderController({
           rejectPendingPairing?.(new WalletPairingExpiredError());
         }, Math.max(0, expiresAt - now()));
         emit({ status: "pairing", pairingUri: uri, pairingExpiresAt: expiresAt });
-      });
+      };
 
       if (!provider.session) {
+        provider.on?.("display_uri", display);
         await Promise.race([
           provider.connect({ optionalChains: OPTIONAL_CHAINS }),
           pairingFailure,
-        ]);
+        ]).finally(() => provider.removeListener?.("display_uri", display));
+        if (attempt !== revision) throw new WalletPairingCancelledError();
       }
       clearPairingTimer();
       rejectPendingPairing = null;
       pendingProvider = null;
       const account = await selectSessionAccount(provider);
+      if (attempt !== revision) throw new WalletPairingCancelledError();
       activeProvider = provider;
       activeKind = "walletconnect";
+      attachProviderEvents(provider, activeKind);
       writeSelection(storage(), activeKind);
       const sessionExpiresAt = scheduleSessionExpiry(provider);
       emit({
@@ -371,6 +426,7 @@ export function createWalletProviderController({
       });
       return { kind: activeKind, provider, account };
     } catch (cause) {
+      if (attempt !== revision) throw new WalletPairingCancelledError();
       clearPairingTimer();
       rejectPendingPairing = null;
       pendingProvider = null;
@@ -395,9 +451,9 @@ export function createWalletProviderController({
     }
   }
 
-  async function connect(kind) {
+  async function connect(kind, uuid) {
     if (!kind) return getActive();
-    return kind === "walletconnect" ? connectWalletConnect() : connectInjected();
+    return kind === "walletconnect" ? connectWalletConnect() : connectInjected(uuid);
   }
 
   async function restore() {
@@ -405,15 +461,18 @@ export function createWalletProviderController({
     restorePromise = (async () => {
       inspect();
       const selected = safeParseSelection(storage());
-      if (selected !== "walletconnect" || !walletConnectEnabled || !projectId) return null;
+      if (selected?.kind !== "walletconnect" || !walletConnectEnabled || !projectId) return null;
+      const attempt = revision;
       emit({ status: "restoring", kind: "walletconnect", errorCode: null, errorMessage: null });
       try {
         const provider = await initWalletConnect();
+        if (attempt !== revision) return null;
         if (!provider.session) {
           emit({ status: "idle", kind: "walletconnect" });
           return null;
         }
         const account = await selectSessionAccount(provider);
+        if (attempt !== revision) return null;
         activeProvider = provider;
         activeKind = "walletconnect";
         attachProviderEvents(provider, activeKind);
@@ -421,6 +480,7 @@ export function createWalletProviderController({
         emit({ status: "connected", kind: activeKind, account, sessionExpiresAt });
         return { kind: activeKind, provider, account };
       } catch (cause) {
+        if (attempt !== revision) return null;
         const error = asError(cause);
         if (error instanceof WalletChainRefusedError) {
           emit({ status: "chain_refused", kind: "walletconnect", errorCode: error.code, errorMessage: error.message });
@@ -442,23 +502,27 @@ export function createWalletProviderController({
     const restored = await restore();
     if (restored) return restored;
     const selected = safeParseSelection(storage());
-    if (selected === "walletconnect" && walletConnectEnabled && projectId) {
+    if (selected?.kind === "walletconnect" && walletConnectEnabled && projectId) {
       throw new WalletUnavailableError("Your wallet pairing is no longer active. Reconnect your wallet before signing.");
     }
     return connectInjected();
   }
 
   async function cancelPairing() {
+    revision++;
     clearPairingTimer();
-    pendingProvider?.signer?.abortPairingAttempt?.();
-    await pendingProvider?.signer?.cleanupPendingPairings?.().catch?.(() => undefined);
+    const pending = pendingProvider;
+    pending?.signer?.abortPairingAttempt?.();
     rejectPendingPairing?.(new WalletPairingCancelledError());
     pendingProvider = null;
     rejectPendingPairing = null;
     emit({ status: "idle", pairingUri: null, pairingExpiresAt: null, errorCode: null, errorMessage: null });
+    await pending?.signer?.cleanupPendingPairings?.().catch?.(() => undefined);
   }
 
   async function disconnect() {
+    revision++;
+    detach();
     explicitDisconnect = true;
     clearPairingTimer();
     clearSessionTimer();
@@ -495,6 +559,7 @@ export function createWalletProviderController({
       return () => listeners.delete(listener);
     },
     getSnapshot: () => state,
+    getRevision: () => revision,
     inspect,
     connect,
     restore,
@@ -515,6 +580,7 @@ const walletProviderController = createWalletProviderController({
 export const subscribeWalletProvider = walletProviderController.subscribe;
 export const getWalletProviderSnapshot = walletProviderController.getSnapshot;
 export const inspectWalletProviders = walletProviderController.inspect;
+export const walletRevision = walletProviderController.getRevision;
 export const connectWallet = walletProviderController.connect;
 export const restoreWalletProvider = walletProviderController.restore;
 export const getActiveWalletProvider = walletProviderController.getActive;

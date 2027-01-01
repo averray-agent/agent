@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, ExternalLink, MonitorSmartphone, ShieldCheck, Smartphone, Wallet } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -30,42 +30,108 @@ export function WalletSignInFlow({
   const [signing, setSigning] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function begin(kind: WalletProviderKind) {
-    if (disabled) return;
-    setError(null);
-    setPrepared(null);
-    setPreparing(kind);
-    try {
-      setPrepared(await prepareSignIn(kind));
-    } catch (cause) {
-      if (!(cause instanceof WalletPairingCancelledError)) {
-        setError(cause instanceof Error ? cause.message : "Wallet connection failed.");
-      }
-    } finally {
-      setPreparing(null);
-    }
-  }
+  const [picker, setPicker] = useState(false);
+  const [retry, setRetry] = useState<{ kind: WalletProviderKind; uuid?: string } | null>(null);
+  const choice = useRef<{ kind: WalletProviderKind; uuid?: string }>({ kind: "injected" });
+  const pending = useRef<AbortController | null>(null);
 
-  async function cancel() {
+  useEffect(() => () => pending.current?.abort(), []);
+
+  function cancel() {
+    if (!pending.current && (wallet.status === "pairing_expired" || wallet.status === "chain_refused")) {
+      void cancelWalletPairing();
+    }
+    pending.current?.abort();
+    pending.current = null;
     setPrepared(null);
     setPreparing(null);
+    setSigning(false);
     setError(null);
-    if (wallet.status === "pairing" || wallet.status === "connecting") {
-      await cancelWalletPairing();
+    setRetry(null);
+    setPicker(false);
+  }
+
+  async function waitForWallet(action: (signal: AbortSignal) => Promise<void>) {
+    pending.current?.abort();
+    const request = new AbortController();
+    pending.current = request;
+    const timer = window.setTimeout(() => {
+      cancel();
+      setRetry(choice.current);
+    }, 90_000);
+    request.signal.addEventListener("abort", () => {
+      window.clearTimeout(timer);
+      void cancelWalletPairing();
+    }, { once: true });
+    try {
+      await action(request.signal);
+    } catch (cause) {
+      if (!request.signal.aborted && !(cause instanceof WalletPairingCancelledError)) {
+        setPrepared(null);
+        setError(cause instanceof Error ? cause.message : "Wallet sign-in failed.");
+      }
+    } finally {
+      window.clearTimeout(timer);
+      if (pending.current === request) {
+        pending.current = null;
+        setPreparing(null);
+        setSigning(false);
+      }
     }
   }
 
-  async function sign() {
-    if (!prepared) return;
+  function begin(kind: WalletProviderKind, uuid?: string) {
+    if (disabled) return;
+    cancel();
+    if (kind === "injected" && uuid === undefined &&
+        (wallet.browserWallets.length > 1 || wallet.missingWallet)) {
+      setPicker(true);
+      return;
+    }
+    choice.current = { kind, uuid: uuid ?? (kind === "injected" ? wallet.browserWallets[0]?.uuid : undefined) };
+    setPreparing(kind);
+    void waitForWallet(async signal => {
+      const next = await prepareSignIn(kind, choice.current.uuid, signal);
+      if (!signal.aborted) setPrepared(next);
+    });
+  }
+
+  function sign() {
+    if (!prepared || signing) return;
     setSigning(true);
     setError(null);
-    try {
-      onSignedIn(await completeSignIn(prepared));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Wallet sign-in failed.");
-    } finally {
-      setSigning(false);
-    }
+    void waitForWallet(async signal => {
+      const session = await completeSignIn(prepared, signal);
+      if (!signal.aborted) onSignedIn(session);
+    });
+  }
+
+  if (retry) {
+    return (
+      <div className="grid gap-4">
+        <p role="alert">No answer from your wallet. Open the extension and check for a pending request, unlock it, or pick another wallet.</p>
+        <Button disabled={disabled} onClick={() => begin(retry.kind, retry.uuid)}>Try again</Button>
+        <Button variant="outline" onClick={() => { cancel(); setPicker(wallet.browserWallets.length > 1 || wallet.missingWallet); }}>Choose another wallet</Button>
+      </div>
+    );
+  }
+
+  if (picker) {
+    return (
+      <div className="grid gap-3">
+        <h2 className="text-xl font-semibold">Choose a browser wallet</h2>
+        {wallet.missingWallet && <p role="status">Your saved wallet is unavailable. Choose a wallet to continue.</p>}
+        {wallet.browserWallets.map(({ uuid, name, icon }) => (
+          <ConnectionButton key={uuid} disabled={disabled} title={name} detail="Connect extension"
+            icon={icon ? <img src={icon} alt="" width={28} height={28} /> : <Wallet />}
+            onClick={() => begin("injected", uuid)} />
+        ))}
+        {!wallet.browserWallets.length && wallet.injectedAvailable && (
+          <Button disabled={disabled} onClick={() => begin("injected", "")}>Use browser wallet</Button>
+        )}
+        <Button variant="ghost" onClick={cancel}>Cancel</Button>
+      </div>
+    );
   }
 
   if (wallet.status === "pairing" && wallet.pairingUri) {
@@ -108,7 +174,7 @@ export function WalletSignInFlow({
 
   if (prepared) {
     return signing && prepared.kind === "walletconnect" ? (
-      <WalletApprovalState prepared={prepared} />
+      <><WalletApprovalState prepared={prepared} /><Button variant="ghost" onClick={cancel}>Cancel</Button></>
     ) : (
       <SiweReview prepared={prepared} signing={signing} onCancel={() => void cancel()} onSign={() => void sign()} />
     );
@@ -171,6 +237,7 @@ export function WalletSignInFlow({
         ) : null}
       </div>
 
+      {preparing && <Button variant="ghost" onClick={cancel}>Cancel</Button>}
       {!injectedReady && !walletConnectReady ? (
         <WalletInstallGuidance provider={wallet.availability} showBrowseLink />
       ) : null}
@@ -256,7 +323,7 @@ function SiweReview({ prepared, signing, onCancel, onSign }: { prepared: Prepare
       <p className="text-xs leading-relaxed text-[var(--muted)]">Signing proves this wallet controls the session. It does not send a transaction or grant custody.</p>
       <div className="flex flex-wrap gap-2">
         <Button size="lg" disabled={signing} onClick={onSign}>{signing ? "Waiting for wallet…" : "Sign this message"}</Button>
-        <Button size="lg" variant="ghost" disabled={signing} onClick={onCancel}>Cancel</Button>
+        <Button size="lg" variant="ghost" onClick={onCancel}>Cancel</Button>
       </div>
     </div>
   );
