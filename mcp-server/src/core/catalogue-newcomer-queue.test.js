@@ -337,20 +337,41 @@ test("disabled queue leaves newcomer refusals unchanged", async () => {
   });
 });
 
-const redisUrl = process.env.CATALOGUE_QUEUE_TEST_REDIS_URL ?? process.env.REDIS_URL ?? "redis://127.0.0.1:6379";
+const redisUrl = process.env.CATALOGUE_QUEUE_TEST_REDIS_URL
+  ?? process.env.VERIFY_RESERVATION_TEST_REDIS_URL;
 
-test("Redis queue grant and consume stay atomic with memory parity", { timeout: 15_000 }, async (t) => {
-  let store;
-  try {
-    store = new RedisStateStore(redisUrl, `newcomer-queue-test:${randomUUID()}`);
-    await store.getCatalogueNewcomerQueue();
-  } catch (error) {
-    t.skip(`Redis unavailable: ${error?.message ?? error}`);
-    return;
+test("Redis queue document round-trips through a stub client", async () => {
+  const redis = new RedisStateStore("redis://unused", "newcomer-queue-stub");
+  const values = new Map();
+  redis.connect = async () => {};
+  redis.client = {
+    async get(key) { return values.get(key) ?? null; },
+    async set(key, value) { values.set(key, value); }
+  };
+  const memory = new MemoryStateStore();
+  const record = {
+    version: 1,
+    entries: [{ wallet: WALLET_A, jobId: "job-a", exposureRaw: "1000000", enqueuedAt: START.toISOString(), expiresAt: "2026-08-14T12:00:00.000Z" }],
+    hold: null
+  };
+  for (const store of [memory, redis]) {
+    await store.putCatalogueNewcomerQueue(record);
+    const loaded = await store.getCatalogueNewcomerQueue();
+    assert.equal(loaded.entries[0].wallet, WALLET_A);
+    loaded.entries[0].wallet = WALLET_B;
+    assert.equal((await store.getCatalogueNewcomerQueue()).entries[0].wallet, WALLET_A);
   }
+});
+
+test("Redis queue grant and consume stay atomic with memory parity", {
+  skip: redisUrl ? false : "set CATALOGUE_QUEUE_TEST_REDIS_URL or VERIFY_RESERVATION_TEST_REDIS_URL",
+  timeout: 15_000
+}, async (t) => {
+  const store = new RedisStateStore(redisUrl, `newcomer-queue-test:${randomUUID()}`);
   t.after(async () => {
     await store.client?.quit?.().catch(() => {});
   });
+  await store.getCatalogueNewcomerQueue();
 
   const memory = queueFor(new MemoryStateStore());
   const redis = queueFor(store);
