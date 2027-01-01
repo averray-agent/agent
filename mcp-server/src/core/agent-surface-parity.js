@@ -162,7 +162,10 @@ export const UNMAPPED_BY_DESIGN = Object.freeze({
       ["POST", "/admin/jobs/pause"],
       ["POST", "/admin/jobs/resume"],
       ["GET", "/admin/jobs/timeline"],
-      ["POST", "/admin/maintainer-repos/:repoId/cooldown/clear"]
+      ["POST", "/admin/maintainer-repos/:repoId/cooldown/clear"],
+      ["GET", "/admin/catalogue/newcomer-holds"],
+      ["POST", "/admin/catalogue/newcomer-holds"],
+      ["POST", "/admin/catalogue/newcomer-holds/:id/revoke"]
     ]),
     ...roleGatedRoutes("operator observability", [
       ["GET", "/admin/sessions"],

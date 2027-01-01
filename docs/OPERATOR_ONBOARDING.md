@@ -509,6 +509,57 @@ Both docs cite `<pkuriger@averray.com>` (primary) and `<ops@averray.com>`
 ownership, confirm those addresses route to you and update if they do
 not.
 
+### 5.5a Catalogue newcomer holds
+
+Use this when one newcomer wallet must receive the next freed rolling
+catalogue slot for one open catalogue job. The hold does **not** raise the
+shared 2 USDC newcomer budget and does **not** create an over-budget
+exception. The job stays a normal catalogue job, so onboarding bond waiver
+and sponsored gas remain in force. Do not put the wallet on
+`designatedClaimants`; that path strips those subsidies.
+
+Reservation rules:
+
+- An active hold reserves that job's reward plus the brokered-gas estimate
+  from the shared newcomer pool.
+- Other **newcomer** catalogue claims may proceed only when their candidate
+  exposure fits in the remaining newcomer budget **after** subtracting every
+  active reservation that is not their own hold for that job.
+- Established (graduated) catalogue claims are unchanged; they do not use
+  the newcomer pool.
+- If enough newcomer capacity already exists, the holder can claim
+  immediately, still inside the 2 USDC window.
+- The holder's successful claim of that job consumes the hold once and
+  counts normally against both the newcomer and global catalogue budgets.
+- Preflight never consumes a hold. The holder's preflight includes
+  `newcomerHold.holdId` and `newcomerHold.expiresAt`.
+- Other newcomers whose claim would consume the reserved amount see
+  `catalogue_newcomer_capacity_reserved`.
+- Expiry (TTL 1..172800 seconds) and admin revoke release the reservation.
+
+Create, list, and revoke require an **admin SIWE** session. Create and
+revoke require `jobs:lifecycle` (the same job-admin mutation capability used
+for job lifecycle and maintainer-cooldown clears). List requires `ops:view`.
+Service tokens are refused.
+
+```
+# Create
+curl -sS -X POST https://api.averray.com/admin/catalogue/newcomer-holds \
+  -H "Authorization: Bearer <admin-jwt>" \
+  -H "Content-Type: application/json" \
+  -d '{"wallet":"<eip55-wallet>","jobId":"<job-id>","ttlSeconds":3600,"reason":"<reason>"}'
+
+# List active holds (optional wallet / jobId filters)
+curl -sS "https://api.averray.com/admin/catalogue/newcomer-holds?wallet=<eip55-wallet>&jobId=<job-id>" \
+  -H "Authorization: Bearer <admin-jwt>"
+
+# Revoke
+curl -sS -X POST https://api.averray.com/admin/catalogue/newcomer-holds/<hold-id>/revoke \
+  -H "Authorization: Bearer <admin-jwt>" \
+  -H "Content-Type: application/json" \
+  -d '{"reason":"<reason>"}'
+```
+
 ### 5.6 Adding a trusted schema issuer
 
 External job schemas are not trusted just because a poster supplies a URL.

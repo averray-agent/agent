@@ -1,6 +1,10 @@
 import { ConfigError } from "./errors.js";
 import { isExternalJob } from "./external-job-lifecycle.js";
 import { decimalToBaseUnits, formatBaseUnits } from "./platform-service-helpers.js";
+import {
+  applyNewcomerHoldReservation,
+  createCatalogueNewcomerHolds
+} from "./catalogue-newcomer-holds.js";
 
 export const DEFAULT_WORKER_CATALOGUE_GLOBAL_DAILY_BUDGET_RAW = 25_000_000;
 export const CATALOGUE_DAILY_BUDGET_EXHAUSTED_REASON = "catalogue_daily_budget_exhausted";
@@ -41,7 +45,8 @@ export class CatalogueDailyBudget {
     stateStore,
     budgetRaw = DEFAULT_WORKER_CATALOGUE_GLOBAL_DAILY_BUDGET_RAW,
     newcomerBudgetRaw = DEFAULT_WORKER_CATALOGUE_NEWCOMER_DAILY_BUDGET_RAW,
-    now = () => new Date()
+    now = () => new Date(),
+    newcomerHolds = undefined
   } = {}) {
     if (typeof stateStore?.listRecentSessions !== "function") {
       throw new ConfigError("The catalogue daily budget requires global session pagination.");
@@ -54,6 +59,16 @@ export class CatalogueDailyBudget {
     this.budgetUnits = nonNegativeRawUnits(budgetRaw, "catalogue global daily budget");
     this.newcomerUnits = nonNegativeRawUnits(newcomerBudgetRaw, "catalogue newcomer daily budget");
     this.now = now;
+    this.newcomerHolds = newcomerHolds ?? (
+      typeof stateStore?.getServiceState === "function"
+        && typeof stateStore?.upsertServiceState === "function"
+        ? createCatalogueNewcomerHolds({
+          stateStore,
+          now,
+          newcomerBudgetRaw: this.newcomerUnits
+        })
+        : undefined
+    );
   }
 
   async getStatus() {
@@ -68,7 +83,7 @@ export class CatalogueDailyBudget {
     };
   }
 
-  async evaluate({ job, workerExposure, catalogueAccess } = {}) {
+  async evaluate({ job, workerExposure, catalogueAccess, wallet } = {}) {
     if (isExternalJob(job)) {
       return {
         eligible: true,
@@ -92,7 +107,7 @@ export class CatalogueDailyBudget {
           current.newcomer.totalUnits + candidate.totalUnits > this.newcomerUnits)) {
         const pool = poolStatus(this.newcomerUnits, current.newcomer);
         const retryAfter = newcomerRetryAfter(current.newcomer, candidate.totalUnits, this.newcomerUnits);
-        return {
+        const exhausted = {
           eligible: false,
           applies: true,
           status: "exceeded",
@@ -103,6 +118,15 @@ export class CatalogueDailyBudget {
           graduationRule: catalogueAccess?.graduationRule ?? "Graduate by settling approved catalogue jobs.",
           message: "This claim exceeds the shared rolling 24-hour allowance for newcomers. External poster-funded work does not use this allowance."
         };
+        return this.applyHoldsToDecision({
+          decision: exhausted,
+          evaluatedAt,
+          wallet,
+          job,
+          candidate,
+          current,
+          newcomer
+        });
       }
       const remainingUnits = this.budgetUnits > current.totalUnits
         ? this.budgetUnits - current.totalUnits
@@ -117,7 +141,7 @@ export class CatalogueDailyBudget {
         ? Math.max(0, Math.ceil((Date.parse(retryAfter) - evaluatedAt.getTime()) / 1_000))
         : undefined;
 
-      return compact({
+      const decision = compact({
         eligible,
         applies: true,
         status: eligible ? "within_budget" : "exceeded",
@@ -147,6 +171,15 @@ export class CatalogueDailyBudget {
           ? "The claim fits within the operator-wide rolling 24-hour catalogue exposure budget."
           : "The operator-wide rolling 24-hour catalogue exposure budget is exhausted. Retry after earlier catalogue exposure ages out. External poster-funded work does not use this budget."
       });
+      return this.applyHoldsToDecision({
+        decision,
+        evaluatedAt,
+        wallet,
+        job,
+        candidate,
+        current,
+        newcomer
+      });
     } catch {
       return {
         eligible: false,
@@ -156,6 +189,21 @@ export class CatalogueDailyBudget {
         message: "The operator-wide catalogue exposure budget could not be proven. Retry after durable session reads recover."
       };
     }
+  }
+
+  async applyHoldsToDecision({ decision, evaluatedAt, wallet, job, candidate, current, newcomer }) {
+    if (!this.newcomerHolds) return decision;
+    const holds = await this.newcomerHolds.listActiveHoldsUnlocked(evaluatedAt);
+    return applyNewcomerHoldReservation({
+      decision,
+      holds,
+      wallet,
+      jobId: job?.id,
+      candidateUnits: candidate.totalUnits,
+      newcomerUsedUnits: current.newcomer.totalUnits,
+      newcomerBudgetUnits: this.newcomerUnits,
+      newcomer
+    });
   }
 
   async currentExposure(now = asDate(this.now(), "catalogue daily budget clock")) {
