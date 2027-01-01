@@ -112,9 +112,92 @@ export function isTerminalSessionStatus(status) {
 const budgetReasons = new Set([
   "catalogue_newcomer_budget_exhausted", "catalogue_daily_budget_exhausted", "daily_exposure_budget_reached"
 ]);
+const ISO_RETRY_AFTER = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u;
 
-/** @param {{ preflight?: unknown, error?: unknown }} input */
-export function claimRetry({ preflight, error }) {
+export const CLAIM_RETRY_MISSING_MESSAGE = "A retry time is not available yet. Check back later.";
+export const CLAIM_RETRY_STALE_RECHECK_MS = 60_000;
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+export function ceilRetryMinute(at) {
+  const ms = new Date(at).getTime();
+  if (!Number.isFinite(ms)) return null;
+  const rem = ((ms % 60_000) + 60_000) % 60_000;
+  return rem === 0 ? ms : ms + (60_000 - rem);
+}
+
+function localYmd(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function formatDay(date, utc = false) {
+  const day = utc ? date.getUTCDate() : date.getDate();
+  const month = MONTHS[utc ? date.getUTCMonth() : date.getMonth()];
+  const year = utc ? date.getUTCFullYear() : date.getFullYear();
+  return `${day} ${month} ${year}`;
+}
+
+export function formatUtcHm(at) {
+  const rounded = ceilRetryMinute(at);
+  if (rounded == null) return null;
+  const date = new Date(rounded);
+  return `${String(date.getUTCHours()).padStart(2, "0")}:${String(date.getUTCMinutes()).padStart(2, "0")}`;
+}
+
+export function formatLocalClaimTime(at, nowMs = Date.now()) {
+  const rounded = ceilRetryMinute(at);
+  if (rounded == null) return null;
+  const date = new Date(rounded);
+  const time = date.toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23"
+  });
+  const showDate = localYmd(date) !== localYmd(new Date(nowMs))
+    || localYmd(date) !== date.toISOString().slice(0, 10);
+  return showDate ? `${formatDay(date)}, ${time}` : time;
+}
+
+export function relativeRetryHint(at, nowMs = Date.now()) {
+  const delta = Number(at) - Number(nowMs);
+  if (!Number.isFinite(delta)) return null;
+  if (delta <= 0) return "now";
+  const minutes = Math.max(1, Math.ceil(delta / 60_000));
+  if (minutes < 60) return `in ${minutes} minute${minutes === 1 ? "" : "s"}`;
+  const hours = Math.floor(minutes / 60);
+  const remain = minutes % 60;
+  if (hours < 48) {
+    const hourPart = `${hours} hour${hours === 1 ? "" : "s"}`;
+    return remain ? `in ${hourPart} ${remain} minute${remain === 1 ? "" : "s"}` : `in ${hourPart}`;
+  }
+  const days = Math.max(1, Math.round(hours / 24));
+  return `in ${days} day${days === 1 ? "" : "s"}`;
+}
+
+export function formatClaimRetryAt(at, nowMs = Date.now()) {
+  const rounded = ceilRetryMinute(at);
+  const local = formatLocalClaimTime(at, nowMs);
+  const utcHm = formatUtcHm(at);
+  if (rounded == null || !local || !utcHm) return CLAIM_RETRY_MISSING_MESSAGE;
+  const date = new Date(rounded);
+  const utc = localYmd(date) !== date.toISOString().slice(0, 10)
+    ? `${formatDay(date, true)}, ${utcHm}`
+    : utcHm;
+  const relative = relativeRetryHint(at, nowMs);
+  return `You can claim again at ${local} (${utc} UTC)${relative ? ` — ${relative}` : ""}.`;
+}
+
+export function claimRetryRefreshDelayMs(retryAt, nowMs, alreadyRefreshed = false) {
+  if (retryAt == null || nowMs == null || retryAt === "" || nowMs === "") return null;
+  const at = Number(retryAt);
+  const now = Number(nowMs);
+  if (!Number.isFinite(at) || !Number.isFinite(now)) return null;
+  if (at > now) return at - now;
+  return alreadyRefreshed ? CLAIM_RETRY_STALE_RECHECK_MS : 0;
+}
+
+/** @param {{ preflight?: unknown, error?: unknown, nowMs?: number }} input */
+export function claimRetry({ preflight, error, nowMs = Date.now() }) {
   const body = error?.body;
   const budgets = body
     ? [{ ...body.details, reason: body.details?.reason ?? body.error }]
@@ -128,20 +211,15 @@ export function claimRetry({ preflight, error }) {
       missing = true;
       continue;
     }
-    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u.test(value)) continue;
+    if (typeof value !== "string" || !ISO_RETRY_AFTER.test(value)) continue;
     const time = Date.parse(value);
     if (Number.isFinite(time) && (latest === null || time > latest)) latest = time;
   }
-  if (latest === null) return missing ? { at: null, message: "No retry time available" } : null;
-  const local = new Date(latest).toLocaleString(undefined, {
-    year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
-    second: "2-digit", timeZoneName: "short"
-  });
-  const utc = new Date(latest).toISOString().slice(0, 19).replace("T", " ");
-  return { at: latest, message: `You can try again from ${local} (${utc} UTC).` };
+  if (latest === null) return missing ? { at: null, message: CLAIM_RETRY_MISSING_MESSAGE } : null;
+  return { at: latest, message: formatClaimRetryAt(latest, nowMs) };
 }
 
-export function buildClaimTerms({ listing, definition, preflight, eligibility, netReward }) {
+export function buildClaimTerms({ listing, definition, preflight, eligibility, netReward, nowMs = Date.now() }) {
   const rewardAmount = firstFinite(definition?.rewardAmount, listing?.reward?.amount, listing?.rewardAmount);
   const rewardAsset = firstString(definition?.rewardAsset, listing?.reward?.asset, listing?.rewardAsset, "asset") ?? "asset";
   const exactNet = firstFinite(netReward, preflight?.netReward);
@@ -172,7 +250,7 @@ export function buildClaimTerms({ listing, definition, preflight, eligibility, n
     waiverApplied,
     gasBrokered,
     eligible: preflight ? preflight.eligible === true && !refusalReason : !refusalReason,
-    retry: preflight?.eligible === false ? claimRetry({ preflight }) : null,
+    retry: preflight?.eligible === false ? claimRetry({ preflight, nowMs }) : null,
     refusalReason: refusalReason ?? null
   };
 }

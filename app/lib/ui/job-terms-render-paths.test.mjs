@@ -145,18 +145,20 @@ test("budget refusals render local time with zone then UTC, selecting the later 
         useJobEligibility: () => ({}), useJobNetReward: () => ({}), useBoundedApi: () => ({})
       }
     }), { jobId: job.id }));
-    const local = new Date(expected).toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric",
-      hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short" });
-    assert.ok(html.includes(`You can try again from ${local} (${expected.slice(0, 19).replace("T", " ")} UTC)`));
+    const at = Date.parse(expected);
+    const absolute = work.formatClaimRetryAt(at).split(" — ")[0];
+    assert.ok(html.includes(absolute));
+    assert.doesNotMatch(html, /Invalid Date/u);
   }
 });
 
 test("only missing budget estimates get a fallback and prose never schedules a retry", () => {
   const retry = (retryAfter, error = reason) => work.claimRetry({ error: { body: { error, details: { retryAfter } } } });
   for (const value of [null, undefined]) {
-    assert.equal(retry(value).message, "No retry time available");
+    assert.equal(retry(value).message, work.CLAIM_RETRY_MISSING_MESSAGE);
     assert.equal(retry(value).at, null);
     assert.equal(retry(value, "other"), null);
+    assert.doesNotMatch(retry(value).message, /Invalid Date/u);
   }
   for (const value of ["when confirmed", "2027-01-02", "2027-01-02T06:00:00", "2027-13-01T00:00:00Z"]) {
     assert.equal(retry(value), null);
@@ -172,7 +174,7 @@ test("errors without a known budget reason have no retry state", () => {
   for (const error of unclassifiedErrors) assert.equal(work.claimRetry({ error }), null);
 });
 
-test("409 holds Claim through refresh, stale cooldown, later release and identity changes", async (t) => {
+test("409 holds Claim through a retryAfter timer, stale cooldown, later release and identity changes", async (t) => {
   const dom = new JSDOM("<main></main>");
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
   const root = createRoot(document.querySelector("main"));
@@ -182,6 +184,7 @@ test("409 holds Claim through refresh, stale cooldown, later release and identit
     for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
   });
   let now = Date.parse(due) - 15000, tick, success, claims = 0, identity = 1;
+  let scheduled = null;
   let failure = { status: 409, body: { error: reason, details: pool } };
   const reads = [0, 0, 0];
   const query = (i) => ({ data: { eligible: true }, mutate: () => { reads[i]++; } });
@@ -197,29 +200,49 @@ test("409 holds Claim through refresh, stale cooldown, later release and identit
     "@/lib/api/client": { extractApiErrorMessage: () => "Refused" },
     "@/lib/api/claim-job": { runClaimJob: async () => { claims++; throw failure; } },
     "@/lib/ui/app-performance.js": { markAppMilestone() {} }, "./ClaimHonestyPanel": panel
-  }, { Date: { now: () => now }, window: { setInterval(fn, ms) { assert.equal(ms, 15000); tick = fn; }, clearInterval() {} } });
+  }, {
+    Date: { now: () => now },
+    window: {
+      setInterval(fn, ms) { assert.equal(ms, 15000); tick = fn; },
+      clearInterval() {},
+      setTimeout(fn, ms) { scheduled = { fn, ms }; return 1; },
+      clearTimeout() { scheduled = null; }
+    }
+  });
   const render = (id = job.id) => act(() => root.render(React.createElement(Detail, { jobId: id })));
-  const advance = (seconds) => act(() => { now += seconds * 1000; tick(); });
+  const advanceClock = (seconds) => act(() => { now += seconds * 1000; tick(); });
+  const fireTimer = async () => {
+    const pending = scheduled;
+    assert.ok(pending, "retry refresh should be scheduled");
+    scheduled = null;
+    now += pending.ms;
+    await act(async () => pending.fn());
+  };
   const button = () => [...document.querySelectorAll("button")].find(b => b.textContent.includes("Claim this job"));
   await render();
   await act(async () => button().click());
-  assert.match(document.body.textContent, /Refused You can try again from .*06:00:00 UTC/);
+  assert.match(document.body.textContent, /Refused You can claim again at .*06:00 UTC/);
   assert.deepEqual(reads, [0, 0, 0]);
-  await advance(15);
+  assert.equal(scheduled.ms, 15000);
+  await advanceClock(15);
+  assert.deepEqual(reads, [0, 0, 0], "the priority clock must not poll preflight");
+  await fireTimer();
   assert.deepEqual(reads, [1, 1, 1]);
   assert.ok(button().disabled);
-  assert.match(document.body.textContent, /06:00:00 UTC/);
+  assert.match(document.body.textContent, /06:00 UTC/);
   preflight.data = { eligible: false, reason, catalogueDailyBudget: pool };
   await act(() => success(preflight.data));
-  await advance(45);
+  assert.equal(scheduled.ms, 60000);
+  await advanceClock(45);
   assert.deepEqual(reads, [1, 1, 1]);
   assert.ok(button().disabled);
-  await advance(15);
+  await fireTimer();
   assert.deepEqual(reads, [2, 2, 2]);
   preflight.data = { eligible: false, reason, dailyExposure: daily };
   await render();
-  assert.match(document.body.textContent, /07:00:00 UTC/);
-  await advance(3540);
+  assert.match(document.body.textContent, /07:00 UTC/);
+  assert.equal(scheduled.ms, Math.max(0, Date.parse(daily.retryAfter) - now));
+  await fireTimer();
   assert.deepEqual(reads, [3, 3, 3]);
   preflight.data = { eligible: true };
   await render();
@@ -242,7 +265,7 @@ test("409 holds Claim through refresh, stale cooldown, later release and identit
     await act(async () => button().click());
     assert.equal(claims, before + 1);
     assert.match(document.body.textContent, /Refused/);
-    assert.doesNotMatch(document.body.textContent, /No retry time available/);
+    assert.doesNotMatch(document.body.textContent, /A retry time is not available yet/);
     assert.equal(button().disabled, false);
   }
 });
