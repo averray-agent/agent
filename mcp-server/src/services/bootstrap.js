@@ -18,6 +18,7 @@ import { loadDepositVestingConfig } from "../core/deposit-vesting.js";
 import { createWorkerDailyExposurePolicy } from "../core/worker-daily-exposure.js";
 import { WorkerProgressionService } from "../core/worker-progression.js";
 import { createCatalogueDailyBudget } from "../core/catalogue-daily-budget.js";
+import { peopleLiteReaderFromEnv } from "./people-lite-reader.js";
 import {
   assertCatalogueDefinitionsHaveLanes,
   createCatalogueLaneDiscipline,
@@ -254,7 +255,10 @@ export function createPlatformService() {
     stateStore,
     workerExposurePolicy
   });
-  const catalogueDailyBudget = createCatalogueDailyBudget({ stateStore });
+  const catalogueDailyBudget = createCatalogueDailyBudget({
+    stateStore,
+    personhoodReader: peopleLiteReaderFromEnv(process.env)
+  });
   const catalogueLaneRegistry = loadCatalogueLaneRegistry();
   const selfIdentityRegistry = createSelfIdentityRegistry();
   assertCatalogueDefinitionsHaveLanes(jobs, catalogueLaneRegistry);
@@ -701,7 +705,11 @@ export async function createPlatformRuntime() {
   const catalogueDailyBudget = initStep(
     "init-catalogue-daily-budget",
     logger,
-    () => createCatalogueDailyBudget({ stateStore, env: process.env })
+    () => createCatalogueDailyBudget({
+      stateStore,
+      env: process.env,
+      personhoodReader: peopleLiteReaderFromEnv(process.env, { logger })
+    })
   );
   const catalogueLaneRegistry = initStep("init-catalogue-lane-registry", logger, () => {
     const registry = loadCatalogueLaneRegistry(process.env);

@@ -1433,7 +1433,12 @@ export class PlatformService {
       const catalogueDailyBudget = this.catalogueDailyBudget
         && workerExposure?.eligible !== false
         && dailyExposure?.eligible !== false
-        ? await this.catalogueDailyBudget.evaluate({ job, workerExposure, catalogueAccess: dailyExposure?.catalogueAccess })
+        ? await this.catalogueDailyBudget.evaluate({
+          job,
+          workerExposure,
+          catalogueAccess: dailyExposure?.catalogueAccess,
+          wallet
+        })
         : undefined;
       const exposureDecision = workerExposure?.eligible === false
         ? workerExposure

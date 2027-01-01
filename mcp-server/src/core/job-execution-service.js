@@ -755,7 +755,7 @@ export class JobExecutionService {
           if (!isDesignatedJob(job)) {
             workerExposure = await this.requireWorkerExposureAllowance({ wallet, job, claimEconomics });
             dailyExposure = await this.requireDailyExposureAllowance({ wallet, job, claimEconomics, workerExposure });
-            catalogueDailyBudget = await this.requireCatalogueDailyBudget({ job, workerExposure, catalogueAccess: dailyExposure?.catalogueAccess });
+            catalogueDailyBudget = await this.requireCatalogueDailyBudget({ wallet, job, workerExposure, catalogueAccess: dailyExposure?.catalogueAccess });
           }
           if (typeof this.blockchainGateway.previewClaimEconomics === "function") {
             const predictedClaimEconomics = claimEconomics;
@@ -789,7 +789,7 @@ export class JobExecutionService {
         if (!isDesignatedJob(job)) {
           workerExposure = await this.requireWorkerExposureAllowance({ wallet, job, claimEconomics });
           dailyExposure = await this.requireDailyExposureAllowance({ wallet, job, claimEconomics, workerExposure });
-          catalogueDailyBudget = await this.requireCatalogueDailyBudget({ job, workerExposure, catalogueAccess: dailyExposure?.catalogueAccess });
+          catalogueDailyBudget = await this.requireCatalogueDailyBudget({ wallet, job, workerExposure, catalogueAccess: dailyExposure?.catalogueAccess });
         }
         claimEconomics = await reserveOnboardingSubsidyForClaim({
           economics: claimEconomics,
@@ -850,7 +850,7 @@ export class JobExecutionService {
         if (!isDesignatedJob(job)) {
           workerExposure = await this.requireWorkerExposureAllowance({ wallet, job, claimEconomics });
           dailyExposure = await this.requireDailyExposureAllowance({ wallet, job, claimEconomics, workerExposure });
-          catalogueDailyBudget = await this.requireCatalogueDailyBudget({ job, workerExposure, catalogueAccess: dailyExposure?.catalogueAccess });
+          catalogueDailyBudget = await this.requireCatalogueDailyBudget({ wallet, job, workerExposure, catalogueAccess: dailyExposure?.catalogueAccess });
         }
         claimEconomics = await reserveOnboardingSubsidyForClaim({
           economics: claimEconomics,
@@ -981,9 +981,9 @@ export class JobExecutionService {
     );
   }
 
-  async requireCatalogueDailyBudget({ job, workerExposure, catalogueAccess }) {
+  async requireCatalogueDailyBudget({ wallet, job, workerExposure, catalogueAccess }) {
     if (!this.catalogueDailyBudget) return undefined;
-    const decision = await this.catalogueDailyBudget.evaluate({ job, workerExposure, catalogueAccess });
+    const decision = await this.catalogueDailyBudget.evaluate({ wallet, job, workerExposure, catalogueAccess });
     if (decision.eligible === true) return decision;
     throw new ConflictError(
       decision.message ?? "The operator-wide catalogue exposure budget could not accept this claim.",

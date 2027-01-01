@@ -15,6 +15,7 @@ interface ClaimTerms {
   eligible: boolean;
   refusalReason: string | null;
   retry?: { message: string } | null;
+  shareNote?: string | null;
 }
 
 export function ClaimHonestyPanel({ terms, walletChecked }: { terms: ClaimTerms; walletChecked: boolean }) {
@@ -54,6 +55,9 @@ export function ClaimHonestyPanel({ terms, walletChecked }: { terms: ClaimTerms;
           <p className="mt-5 rounded-[var(--radius-sm)] bg-[var(--warn-soft)] px-4 py-3 text-sm font-medium text-[var(--warn)]" role="alert">
             This claim would be refused: {terms.refusalReason.replace(/_/gu, " ")}. {terms.retry?.message}
           </p>
+        ) : null}
+        {terms.shareNote ? (
+          <p className="mt-4 text-xs leading-relaxed text-[var(--muted)]">{terms.shareNote}</p>
         ) : null}
         {!walletChecked ? (
           <p className="mt-4 text-xs leading-relaxed text-[var(--muted)]">

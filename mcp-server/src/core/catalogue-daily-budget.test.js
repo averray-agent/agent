@@ -53,10 +53,20 @@ async function putClaim(stateStore, {
 }
 
 test("catalogue global budget has the reviewed default and zero kill-switch", () => {
-  assert.deepEqual(loadCatalogueDailyBudgetConfig({}), { budgetRaw: 25_000_000, newcomerBudgetRaw: 2_000_000 });
+  assert.deepEqual(loadCatalogueDailyBudgetConfig({}), {
+    budgetRaw: 25_000_000,
+    newcomerBudgetRaw: 2_000_000,
+    personhoodShareEnabled: false,
+    personhoodReservedRaw: 800_000
+  });
   assert.deepEqual(
     loadCatalogueDailyBudgetConfig({ WORKER_CATALOGUE_GLOBAL_DAILY_BUDGET_RAW: "0" }),
-    { budgetRaw: 0, newcomerBudgetRaw: 2_000_000 }
+    {
+      budgetRaw: 0,
+      newcomerBudgetRaw: 2_000_000,
+      personhoodShareEnabled: false,
+      personhoodReservedRaw: 800_000
+    }
   );
   assert.throws(
     () => new CatalogueDailyBudget({

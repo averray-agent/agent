@@ -111,6 +111,21 @@ test("claim refusal is named before the claim action", () => {
   assert.equal(terms.refusalReason, "insufficient_liquidity");
 });
 
+test("preflight personhood share copy is shown on the claim terms", () => {
+  const terms = buildClaimTerms({
+    listing: { reward: { amount: 1, asset: "USDC" } },
+    preflight: {
+      eligible: true,
+      catalogueDailyBudget: {
+        personhoodShare: {
+          message: "Lite or Full personhood can use the reserved newcomer slice and any unused anonymous capacity."
+        }
+      }
+    }
+  });
+  assert.match(terms.shareNote, /reserved newcomer slice/u);
+});
+
 test("work board priority window shows the honest countdown and qualifying condition", async () => {
   assert.deepEqual(
     priorityWindowDisplay(

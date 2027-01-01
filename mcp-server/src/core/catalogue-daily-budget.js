@@ -1,5 +1,14 @@
 import { ConfigError } from "./errors.js";
 import { isExternalJob } from "./external-job-lifecycle.js";
+import {
+  PERSONHOOD_SHARE_ANONYMOUS,
+  PERSONHOOD_SHARE_PERSONHOOD,
+  admitPersonhoodShare,
+  classifyPersonhoodShare,
+  loadNewcomerPersonhoodShareConfig,
+  personhoodShareMessage,
+  personhoodShareStatus
+} from "./newcomer-personhood-share.js";
 import { decimalToBaseUnits, formatBaseUnits } from "./platform-service-helpers.js";
 
 export const DEFAULT_WORKER_CATALOGUE_GLOBAL_DAILY_BUDGET_RAW = 25_000_000;
@@ -13,17 +22,21 @@ const USDC_DECIMALS = 6;
 const ROLLING_WINDOW_MS = 24 * 60 * 60 * 1_000;
 
 export function loadCatalogueDailyBudgetConfig(env = process.env) {
+  const newcomerBudgetRaw = nonNegativeIntegerConfig(
+    env.WORKER_CATALOGUE_NEWCOMER_DAILY_BUDGET_RAW,
+    DEFAULT_WORKER_CATALOGUE_NEWCOMER_DAILY_BUDGET_RAW,
+    "WORKER_CATALOGUE_NEWCOMER_DAILY_BUDGET_RAW"
+  );
+  const personhoodShare = loadNewcomerPersonhoodShareConfig(env, { newcomerBudgetRaw });
   return {
-    newcomerBudgetRaw: nonNegativeIntegerConfig(
-      env.WORKER_CATALOGUE_NEWCOMER_DAILY_BUDGET_RAW,
-      DEFAULT_WORKER_CATALOGUE_NEWCOMER_DAILY_BUDGET_RAW,
-      "WORKER_CATALOGUE_NEWCOMER_DAILY_BUDGET_RAW"
-    ),
+    newcomerBudgetRaw,
     budgetRaw: nonNegativeIntegerConfig(
       env.WORKER_CATALOGUE_GLOBAL_DAILY_BUDGET_RAW,
       DEFAULT_WORKER_CATALOGUE_GLOBAL_DAILY_BUDGET_RAW,
       "WORKER_CATALOGUE_GLOBAL_DAILY_BUDGET_RAW"
-    )
+    ),
+    personhoodShareEnabled: personhoodShare.enabled,
+    personhoodReservedRaw: personhoodShare.reservedRaw
   };
 }
 
@@ -31,9 +44,10 @@ export function createCatalogueDailyBudget({
   stateStore,
   env = process.env,
   config = loadCatalogueDailyBudgetConfig(env),
+  personhoodReader = undefined,
   now = () => new Date()
 } = {}) {
-  return new CatalogueDailyBudget({ stateStore, ...config, now });
+  return new CatalogueDailyBudget({ stateStore, ...config, personhoodReader, now });
 }
 
 export class CatalogueDailyBudget {
@@ -41,6 +55,9 @@ export class CatalogueDailyBudget {
     stateStore,
     budgetRaw = DEFAULT_WORKER_CATALOGUE_GLOBAL_DAILY_BUDGET_RAW,
     newcomerBudgetRaw = DEFAULT_WORKER_CATALOGUE_NEWCOMER_DAILY_BUDGET_RAW,
+    personhoodShareEnabled = false,
+    personhoodReservedRaw = 800_000,
+    personhoodReader = undefined,
     now = () => new Date()
   } = {}) {
     if (typeof stateStore?.listRecentSessions !== "function") {
@@ -53,6 +70,18 @@ export class CatalogueDailyBudget {
     this.stateStore = stateStore;
     this.budgetUnits = nonNegativeRawUnits(budgetRaw, "catalogue global daily budget");
     this.newcomerUnits = nonNegativeRawUnits(newcomerBudgetRaw, "catalogue newcomer daily budget");
+    this.personhoodShareEnabled = personhoodShareEnabled === true;
+    this.personhoodReservedUnits = nonNegativeRawUnits(
+      personhoodReservedRaw,
+      "catalogue newcomer personhood reserved share"
+    );
+    if (this.personhoodShareEnabled) {
+      loadNewcomerPersonhoodShareConfig({
+        WORKER_CATALOGUE_NEWCOMER_PERSONHOOD_SHARE_ENABLED: "true",
+        WORKER_CATALOGUE_NEWCOMER_PERSONHOOD_RESERVED_RAW: this.personhoodReservedUnits.toString()
+      }, { newcomerBudgetRaw: Number(this.newcomerUnits) });
+    }
+    this.personhoodReader = personhoodReader;
     this.now = now;
   }
 
@@ -64,11 +93,24 @@ export class CatalogueDailyBudget {
       windowSeconds: ROLLING_WINDOW_MS / 1_000,
       evaluatedAt: evaluatedAt.toISOString(),
       ...poolStatus(this.budgetUnits, current),
-      newcomer: poolStatus(this.newcomerUnits, current.newcomer)
+      newcomer: {
+        ...poolStatus(this.newcomerUnits, current.newcomer),
+        ...(this.personhoodShareEnabled
+          ? {
+            personhoodShare: personhoodShareStatus({
+              enabled: true,
+              reservedUnits: this.personhoodReservedUnits,
+              totalUnits: this.newcomerUnits,
+              anonymousUsedUnits: current.newcomer.anonymous.totalUnits,
+              personhoodUsedUnits: current.newcomer.personhood.totalUnits
+            })
+          }
+          : {})
+      }
     };
   }
 
-  async evaluate({ job, workerExposure, catalogueAccess } = {}) {
+  async evaluate({ job, workerExposure, catalogueAccess, wallet } = {}) {
     if (isExternalJob(job)) {
       return {
         eligible: true,
@@ -88,10 +130,32 @@ export class CatalogueDailyBudget {
       const projectedUnits = current.totalUnits + candidate.totalUnits;
       const eligible = this.budgetUnits > 0n && projectedUnits <= this.budgetUnits;
       const newcomer = catalogueAccess?.established !== true;
+      const share = newcomer && this.personhoodShareEnabled
+        ? await this.resolvePersonhoodShare(wallet)
+        : { shareClass: PERSONHOOD_SHARE_ANONYMOUS, tier: null, failOpen: false };
+      const shareDecision = eligible && newcomer && this.personhoodShareEnabled
+        ? admitPersonhoodShare({
+          shareClass: share.shareClass,
+          candidateUnits: candidate.totalUnits,
+          totalUnits: this.newcomerUnits,
+          reservedUnits: this.personhoodReservedUnits,
+          anonymousUsedUnits: current.newcomer.anonymous.totalUnits,
+          personhoodUsedUnits: current.newcomer.personhood.totalUnits
+        })
+        : { eligible: true };
       if (eligible && newcomer && (this.newcomerUnits === 0n ||
-          current.newcomer.totalUnits + candidate.totalUnits > this.newcomerUnits)) {
+          current.newcomer.totalUnits + candidate.totalUnits > this.newcomerUnits ||
+          shareDecision.eligible !== true)) {
         const pool = poolStatus(this.newcomerUnits, current.newcomer);
-        const retryAfter = newcomerRetryAfter(current.newcomer, candidate.totalUnits, this.newcomerUnits);
+        const retryAfter = this.personhoodShareEnabled
+          ? shareRetryAfter({
+            current: current.newcomer,
+            candidate: candidate.totalUnits,
+            shareClass: share.shareClass,
+            totalUnits: this.newcomerUnits,
+            reservedUnits: this.personhoodReservedUnits
+          })
+          : newcomerRetryAfter(current.newcomer, candidate.totalUnits, this.newcomerUnits);
         return {
           eligible: false,
           applies: true,
@@ -101,7 +165,12 @@ export class CatalogueDailyBudget {
           retryAfter,
           ...(retryAfter ? { retryAfterSeconds: Math.max(0, Math.ceil((Date.parse(retryAfter) - evaluatedAt.getTime()) / 1_000)) } : {}),
           graduationRule: catalogueAccess?.graduationRule ?? "Graduate by settling approved catalogue jobs.",
-          message: "This claim exceeds the shared rolling 24-hour allowance for newcomers. External poster-funded work does not use this allowance."
+          ...(this.personhoodShareEnabled
+            ? { personhoodShare: this.publicShare(share, current.newcomer) }
+            : {}),
+          message: this.personhoodShareEnabled
+            ? `${personhoodShareMessage({ ...share, enabled: true })} This claim exceeds that share of the unchanged rolling 24-hour newcomer allowance. External poster-funded work does not use this allowance.`
+            : "This claim exceeds the shared rolling 24-hour allowance for newcomers. External poster-funded work does not use this allowance."
         };
       }
       const remainingUnits = this.budgetUnits > current.totalUnits
@@ -141,10 +210,21 @@ export class CatalogueDailyBudget {
         entry: {
           version: ENTRY_VERSION,
           newcomer,
-          candidate: publicComponents(candidate)
+          candidate: publicComponents(candidate),
+          ...(this.personhoodShareEnabled && newcomer
+            ? {
+              personhoodShare: share.shareClass,
+              personhoodTier: share.tier
+            }
+            : {})
         },
+        ...(this.personhoodShareEnabled && newcomer
+          ? { personhoodShare: this.publicShare(share, current.newcomer) }
+          : {}),
         message: eligible
-          ? "The claim fits within the operator-wide rolling 24-hour catalogue exposure budget."
+          ? (this.personhoodShareEnabled && newcomer
+            ? `${personhoodShareMessage({ ...share, enabled: true })} The claim fits within the operator-wide rolling 24-hour catalogue exposure budget.`
+            : "The claim fits within the operator-wide rolling 24-hour catalogue exposure budget.")
           : "The operator-wide rolling 24-hour catalogue exposure budget is exhausted. Retry after earlier catalogue exposure ages out. External poster-funded work does not use this budget."
       });
     } catch {
@@ -158,11 +238,43 @@ export class CatalogueDailyBudget {
     }
   }
 
+  async resolvePersonhoodShare(wallet) {
+    if (typeof this.personhoodReader?.read !== "function" || typeof wallet !== "string") {
+      return classifyPersonhoodShare(null);
+    }
+    try {
+      return classifyPersonhoodShare(await this.personhoodReader.read(wallet));
+    } catch {
+      return classifyPersonhoodShare(null);
+    }
+  }
+
+  publicShare(share, current) {
+    return {
+      ...personhoodShareStatus({
+        enabled: true,
+        reservedUnits: this.personhoodReservedUnits,
+        totalUnits: this.newcomerUnits,
+        anonymousUsedUnits: current.anonymous.totalUnits,
+        personhoodUsedUnits: current.personhood.totalUnits
+      }),
+      class: share.shareClass,
+      tier: share.tier,
+      failOpen: share.failOpen === true,
+      message: personhoodShareMessage({ ...share, enabled: true })
+    };
+  }
+
   async currentExposure(now = asDate(this.now(), "catalogue daily budget clock")) {
     const cutoffMs = now.getTime() - ROLLING_WINDOW_MS;
     const sessions = await collectRecentSessions(this.stateStore);
     const global = emptyWindow();
-    const newcomer = { ...emptyWindow(), releases: [] };
+    const newcomer = {
+      ...emptyWindow(),
+      releases: [],
+      anonymous: { ...emptyWindow(), releases: [] },
+      personhood: { ...emptyWindow(), releases: [] }
+    };
 
     for (const session of sessions) {
       if (isExternalJob(session?.jobSnapshot?.definition)) continue;
@@ -179,7 +291,13 @@ export class CatalogueDailyBudget {
       // Count them conservatively until they age out; never reclassify a past claim.
       if (entry.version === LEGACY_VERSION || entry.newcomer !== false) {
         addToWindow(newcomer, exposure.totalUnits, claimedAt);
-        newcomer.releases.push({ at: claimedAt.getTime() + ROLLING_WINDOW_MS, units: exposure.totalUnits });
+        const release = { at: claimedAt.getTime() + ROLLING_WINDOW_MS, units: exposure.totalUnits };
+        newcomer.releases.push(release);
+        const bucket = entry.personhoodShare === PERSONHOOD_SHARE_PERSONHOOD
+          ? newcomer.personhood
+          : newcomer.anonymous;
+        addToWindow(bucket, exposure.totalUnits, claimedAt);
+        bucket.releases.push(release);
       }
     }
     return { ...global, newcomer };
@@ -233,6 +351,33 @@ function newcomerRetryAfter(window, candidate, limit) {
   for (const release of window.releases.sort((a, b) => a.at - b.at)) {
     projected -= release.units;
     if (projected <= limit) return new Date(release.at).toISOString();
+  }
+  return null;
+}
+
+function shareRetryAfter({ current, candidate, shareClass, totalUnits, reservedUnits }) {
+  if (totalUnits === 0n || candidate > totalUnits) return null;
+  let anonymousUsedUnits = current.anonymous.totalUnits;
+  let personhoodUsedUnits = current.personhood.totalUnits;
+  const releases = [
+    ...current.anonymous.releases.map((release) => ({ ...release, shareClass: PERSONHOOD_SHARE_ANONYMOUS })),
+    ...current.personhood.releases.map((release) => ({ ...release, shareClass: PERSONHOOD_SHARE_PERSONHOOD }))
+  ].sort((a, b) => a.at - b.at);
+  for (const release of releases) {
+    if (release.shareClass === PERSONHOOD_SHARE_PERSONHOOD) {
+      personhoodUsedUnits -= release.units;
+    } else {
+      anonymousUsedUnits -= release.units;
+    }
+    const decision = admitPersonhoodShare({
+      shareClass,
+      candidateUnits: candidate,
+      totalUnits,
+      reservedUnits,
+      anonymousUsedUnits,
+      personhoodUsedUnits
+    });
+    if (decision.eligible) return new Date(release.at).toISOString();
   }
   return null;
 }

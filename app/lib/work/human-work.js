@@ -173,7 +173,11 @@ export function buildClaimTerms({ listing, definition, preflight, eligibility, n
     gasBrokered,
     eligible: preflight ? preflight.eligible === true && !refusalReason : !refusalReason,
     retry: preflight?.eligible === false ? claimRetry({ preflight }) : null,
-    refusalReason: refusalReason ?? null
+    refusalReason: refusalReason ?? null,
+    shareNote: firstString(
+      preflight?.catalogueDailyBudget?.personhoodShare?.message,
+      eligibility?.catalogueDailyBudget?.personhoodShare?.message
+    )
   };
 }
 

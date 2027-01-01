@@ -151,6 +151,25 @@ test("budget refusals render local time with zone then UTC, selecting the later 
   }
 });
 
+test("personhood share copy from preflight is visible on the claim panel", () => {
+  const html = renderToStaticMarkup(React.createElement(detail(true, {
+    "./ClaimHonestyPanel": panel, "@/lib/api/hooks": {
+      useHumanWorkJobs: () => ({ data: { jobs: [job] } }), useJobDefinition: () => ({ data: job }),
+      useJobPreflight: () => ({ data: {
+        eligible: true,
+        catalogueDailyBudget: {
+          personhoodShare: {
+            message: "This wallet is on the anonymous newcomer share. Lite or Full personhood is optional and never required to claim."
+          }
+        }
+      } }),
+      useJobEligibility: () => ({}), useJobNetReward: () => ({}), useBoundedApi: () => ({})
+    }
+  }), { jobId: job.id }));
+  assert.match(html, /anonymous newcomer share/u);
+  assert.match(html, /optional and never required to claim/u);
+});
+
 test("only missing budget estimates get a fallback and prose never schedules a retry", () => {
   const retry = (retryAfter, error = reason) => work.claimRetry({ error: { body: { error, details: { retryAfter } } } });
   for (const value of [null, undefined]) {

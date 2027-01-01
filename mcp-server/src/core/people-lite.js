@@ -38,9 +38,9 @@ export const POLKADOT_HUB_CHAIN_ID = 420420419;
 export const PEOPLE_LITE_BATCH_LIMIT = 50;
 
 export const PEOPLE_LITE_COPY = Object.freeze({
-  lite: "Lite is an attested Polkadot App install or another governance-authorized attestation. Soft signal only. It does not provide hard sybil resistance. Averray does not run an attester, and this signal does not change claim caps or payouts.",
-  full: "Full is the stronger on-chain personhood track. When this snapshot includes an Individuality tag, it is in detail.sdkTag. Soft signal only. Averray does not run an attester, and this signal does not change claim caps or payouts.",
-  suspended: "The chain label is Suspended. Privileges are treated as none. Averray does not run an attester, and this signal does not change claim caps or payouts."
+  lite: "Lite is an attested Polkadot App install or another governance-authorized attestation. Soft signal only. It does not provide hard sybil resistance. Averray does not run an attester. This signal does not gate claims or payouts. An optional reserved share of the newcomer allowance stays off unless the operator enables it.",
+  full: "Full is the stronger on-chain personhood track. When this snapshot includes an Individuality tag, it is in detail.sdkTag. Soft signal only. Averray does not run an attester. This signal does not gate claims or payouts. An optional reserved share of the newcomer allowance stays off unless the operator enables it.",
+  suspended: "The chain label is Suspended. Privileges are treated as none. Averray does not run an attester. This signal does not gate claims or payouts."
 });
 
 const PERSONHOOD_IFACE = new Interface([

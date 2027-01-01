@@ -3178,6 +3178,74 @@
         }
       }
     },
+    "/people/personhood/{wallet}": {
+      "get": {
+        "tags": [
+          "Discovery"
+        ],
+        "operationId": "getWalletPersonhood",
+        "summary": "Read pinned wallet personhood",
+        "description": "Pinned personhood read for one wallet: tier none, lite, or full, display name, and the finalized block. Not a claim or payout gate.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "wallet",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Pinned personhood read for one wallet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/people/personhood": {
+      "get": {
+        "tags": [
+          "Discovery"
+        ],
+        "operationId": "getWalletPersonhoodBatch",
+        "summary": "Read pinned personhood for up to 50 wallets",
+        "description": "Batch pinned personhood read. One finalized snapshot covers every wallet in the request.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "wallets",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Pinned personhood reads sharing one snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/shares/{token}": {
       "get": {
         "tags": [

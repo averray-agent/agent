@@ -44,6 +44,7 @@ test("pinned fixtures project none, lite, and full-track with one snapshot", () 
   assert.equal(reads[1].line.text, "cedar.07");
   assert.match(reads[1].line.tooltip, /governance-authorized attestation/u);
   assert.match(reads[1].line.tooltip, /hard sybil resistance/u);
+  assert.match(reads[1].line.tooltip, /does not gate claims or payouts/u);
   assert.equal(reads[2].line.pill, "full");
   assert.equal(reads[2].line.text, "cedar.dot");
 });
