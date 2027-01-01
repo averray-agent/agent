@@ -48,7 +48,11 @@ const ACCOUNT_FUNDING = {
 const WORKER_DOOR = {
   selfDeposit: ACCOUNT_FUNDING,
   accountFunding: ACCOUNT_FUNDING,
-  withdrawal: { httpRouteAvailable: false }
+  withdrawal: {
+    httpRouteAvailable: true,
+    http: { method: "POST", path: "/account/withdraw/transactions" },
+    mcp: { tool: "buildWithdrawTransactions" }
+  }
 };
 const POSTER_ONBOARDING = {
   version: "poster-onboarding-v1",

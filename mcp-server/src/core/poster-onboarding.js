@@ -494,15 +494,24 @@ function buildPosterFacts({ token, agentAccountCore, v3Active = false }) {
   const tokenAddress = token?.address ?? "<token address>";
   return {
     withdrawal: {
-      httpRouteAvailable: false,
+      httpRouteAvailable: true,
       explanation: v3Active
-        ? "Recovery depends on funding state. After funding fails, the deposit remains in AgentAccountCore liquid and the poster can withdraw it immediately. After funding succeeds, AgentAccountCore.withdraw cannot release reserved funds; the recorded poster can cancel an Open job after 1h for an instant refund."
-        : "Recovery depends on funding state. After funding fails, the deposit remains in AgentAccountCore liquid and the poster can withdraw it immediately on chain without an operator. After funding succeeds, the amount is reserved and AgentAccountCore.withdraw cannot release it; the operator-mediated cancellation rescue is the only recovery path.",
+        ? "Recovery depends on funding state. After funding fails, the deposit remains in AgentAccountCore liquid and the poster can request unsigned withdrawal templates from POST /account/withdraw/transactions or buildWithdrawTransactions, then sign and broadcast them. After funding succeeds, AgentAccountCore.withdraw cannot release reserved funds; the recorded poster can cancel an Open job after 1h for an instant refund."
+        : "Recovery depends on funding state. After funding fails, the deposit remains in AgentAccountCore liquid and the poster can request unsigned withdrawal templates from POST /account/withdraw/transactions or buildWithdrawTransactions, then sign and broadcast them without an operator. After funding succeeds, the amount is reserved and AgentAccountCore.withdraw cannot release it; the operator-mediated cancellation rescue is the only recovery path.",
+      http: {
+        method: "POST",
+        path: "/account/withdraw/transactions",
+        authorization: "authenticated bearer token with account:read"
+      },
+      mcp: {
+        tool: "buildWithdrawTransactions",
+        authorization: "authenticated bearer token with account:read"
+      },
       whenFundingFailed: {
         positionState: "liquid",
         withdrawalAvailable: true,
         operatorRequired: false,
-        action: "Withdraw the liquid amount directly from the poster wallet on chain."
+        action: "Request unsigned withdrawal templates for the liquid amount, then sign and broadcast them from the poster wallet."
       },
       whenFundingSucceeded: {
         positionState: "reserved",
@@ -597,9 +606,18 @@ function buildWorkerFacts({
         "Mainnet USDC is not auto-mintable, so workers must use the self-deposit transactions above. Route capability does not imply that an arbitrary wallet or asset can be funded."
     },
     withdrawal: {
-      httpRouteAvailable: false,
+      httpRouteAvailable: true,
       explanation:
-        "Withdraw directly from the worker wallet on-chain. Only liquid AAC balance is withdrawable; reserved reward funding, collateral, strategy allocations, job stake, and debt constraints remain enforced by AgentAccountCore.",
+        "POST /account/withdraw/transactions (or MCP buildWithdrawTransactions) returns unsigned AgentAccountCore withdrawal templates. The worker signs, pays DOT gas, and broadcasts. Only liquid AAC balance is withdrawable; reserved reward funding, collateral, strategy allocations, job stake, and debt constraints remain enforced by AgentAccountCore.",
+      http: {
+        method: "POST",
+        path: "/account/withdraw/transactions",
+        authorization: "authenticated bearer token with account:read"
+      },
+      mcp: {
+        tool: "buildWithdrawTransactions",
+        authorization: "authenticated bearer token with account:read"
+      },
       onChain: {
         available: Boolean(agentAccountCore && token?.address),
         contract: "AgentAccountCore",

@@ -151,7 +151,8 @@ the claim clock. An ambiguous verdict still requires human arbitration.
 ### 7. Withdraw liquid earnings
 
 1. **Tool:** `buildWithdrawTransactions` — request an unsigned withdrawal for
-   the exact liquid amount and destination you intend.
+   the exact liquid amount and destination you intend. The HTTP twin is
+   `POST /account/withdraw/transactions`.
 2. Verify the returned chain, contract, function, asset, raw amount, destination,
    calldata, and value. Sign and broadcast with the worker wallet through its
    own RPC.
