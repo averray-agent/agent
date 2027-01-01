@@ -11,7 +11,6 @@ import {EscrowCore} from "../contracts/EscrowCore.sol";
 import {ReputationSBT} from "../contracts/ReputationSBT.sol";
 import {DepositPoolV22} from "../contracts/DepositPoolV22.sol";
 import {IDepositPoolVenueAdapter} from "../contracts/interfaces/IDepositPoolVenueAdapter.sol";
-import {DeployedContract} from "../contracts/lib/DeployedContract.sol";
 
 interface VmCompat {
     function etch(address target, bytes calldata code) external;
@@ -22,7 +21,8 @@ interface VmCompat {
 /// @dev Foundry cannot execute a real 7702 authorization. These tests etch the
 ///      23-byte `0xef0100 || target` designator that `eth_getCode` and
 ///      `EXTCODESIZE` report for a delegated EOA, then exercise the user paths
-///      that must keep treating that address as a wallet.
+///      that must keep treating that address as a wallet. They do not change
+///      deployed contract source.
 contract ReviveV270CompatTest is Test {
     VmCompat private constant vmCompat = VmCompat(address(uint160(uint256(keccak256("hevm cheat code")))));
     bytes internal constant DESIGNATOR_PREFIX = hex"ef0100";
@@ -71,15 +71,6 @@ contract ReviveV270CompatTest is Test {
         pool = new DepositPoolV22(
             policy, address(usdc), address(this), IDepositPoolVenueAdapter(address(0)), address(0xC)
         );
-    }
-
-    function testDesignatorIsNotADeployedContract() public {
-        _etchDesignator(delegated);
-        assertEq(delegated.code.length, 23);
-        require(!DeployedContract.isDeployedContract(delegated), "DESIGNATOR_IS_CONTRACT");
-        require(!DeployedContract.isDeployedContract(address(0x1234)), "EMPTY_IS_CONTRACT");
-        require(DeployedContract.isDeployedContract(address(accounts)), "AAC_NOT_CONTRACT");
-        require(DeployedContract.isDeployedContract(address(venue)), "VENUE_NOT_CONTRACT");
     }
 
     function testDelegatedEoaCanDepositAndWithdrawAgentAccount() public {
@@ -147,12 +138,6 @@ contract ReviveV270CompatTest is Test {
         assertEq(usdc.balanceOf(delegated), 20e6);
         assertEq(pool.balanceOf(delegated), 0);
         assertEq(delegated.code.length, 23);
-    }
-
-    function testVenueAdapterRejectsDelegatedEoaDesignator() public {
-        _etchDesignator(delegated);
-        vmCompat.expectRevert(DepositPoolV22.InvalidVenueAdapter.selector);
-        pool.setVenueAdapter(IDepositPoolVenueAdapter(delegated));
     }
 
     function testVenueAdapterRejectsEmptyAccount() public {

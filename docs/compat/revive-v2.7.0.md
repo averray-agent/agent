@@ -62,7 +62,7 @@ Foundry tests in `test/ReviveV270Compat.t.sol` etch the 23-byte designator onto 
 - create and claim an EscrowCore job
 - deposit and redeem on DepositPoolV22
 
-All six tests passed. **Verified** in Foundry. Foundry does not process a real EIP-7702 authorization list, and it does not execute Hub's 7702 runtime. Live delegated-EOA execution on Hub is **unverified**.
+Those user-path tests passed. **Verified** in Foundry. Foundry does not process a real EIP-7702 authorization list, and it does not execute Hub's 7702 runtime. Live delegated-EOA execution on Hub is **unverified**.
 
 ### Checks that require a deployed contract
 
@@ -70,13 +70,15 @@ These treat non-empty code as "this is a contract":
 
 | Location | Check | 7702 effect |
 |---|---|---|
-| `contracts/DepositPoolV22.sol` `_validateVenueAdapter` | previously `code.length == 0` | a delegated EOA would pass the code check, then be called as the venue adapter |
+| `contracts/DepositPoolV22.sol` `_validateVenueAdapter` | `code.length == 0` | a delegated EOA would pass the code check, then be called as the venue adapter |
 | `contracts/DepositPool.sol`, `DepositPoolV2.sol` | same `code.length == 0` adapter check | same, on undeployed / legacy sources |
 | `contracts/CreditBook.sol`, `CreditPool.sol`, aggregator adapters | constructor `code.length == 0` | a delegated EOA could be accepted as a dependency at deploy time |
 | `scripts/ops/check-testnet-liveness.mjs` `isCodePresent` | any non-empty code means the contract survived | a 7702 designator at a manifest address would look "present" |
 | `scripts/ops/check-x402-ramp-readiness.mjs` | `code === "0x" ? "EOA" : "CONTRACT"` | display label only, and this check is on Base, not Hub |
 
-**Fix in this change:** `contracts/lib/DeployedContract.sol` treats empty code and the 23-byte `0xef0100` designator as not a deployed contract. Live `DepositPoolV22._validateVenueAdapter` now uses that helper. The owner-only setter is the path that could otherwise bind a delegated EOA as the venue. This source change does not alter the already-deployed bytecode. **Verified** by Foundry: a designator and an empty account both revert `InvalidVenueAdapter`.
+**To-do for the next pool version:** reject both an empty account and a 23-byte `0xef0100 || target` designator in the venue-adapter check. The current check only rejects `code.length == 0`, so a delegated EOA can pass it and then be called as the adapter. This PR does not change `contracts/DepositPoolV22.sol`. Production runs `16041121`, and `scripts/ops/check-contract-source-drift.mjs` treats a compiled runtime change to `depositPool`, `depositPoolV2`, `depositPoolV22`, or `aacPoolAggregatorAdapterV22` as unallowlisted drift. Merging a pool-source edit would fail that deploy gate. The next pool version can take the adapter check together with its own deployment.
+
+The current source still rejects an empty venue adapter. **Verified** by Foundry. Rejection of a 7702 designator is **not** implemented.
 
 Legacy `DepositPool.sol` / `DepositPoolV2.sol` and the CreditBook / CreditPool constructor checks were left unchanged. They are not the live user-wallet path. **Verified** as remaining source.
 
@@ -147,21 +149,21 @@ Our contracts were **not** executed by this framework. Reasons:
 
 | Change | Why |
 |---|---|
-| `contracts/lib/DeployedContract.sol` | 7702 designators are code, but they are not deployed contracts |
-| `DepositPoolV22._validateVenueAdapter` | stop a delegated EOA from passing the venue-adapter code check |
-| `test/ReviveV270Compat.t.sol` | pin that designator-bearing wallets can still use AAC, EscrowCore, and the pool, and that the venue setter rejects a designator |
+| `test/ReviveV270Compat.t.sol` | pin that designator-bearing wallets can still use AAC, EscrowCore, and the pool |
+| Next pool version | reject empty accounts and 7702 designators as venue adapters |
 
-No backend gas-limit change was required. No deploy.
+No contract source was changed. No backend gas-limit change was required. No deploy.
 
 ## Checks
 
-- `forge test` — 326 passed, 0 failed, including the 6 new compatibility tests.
+- `forge test`: 324 passed, 0 failed, including 4 compatibility tests that do not change contract source.
+- `node scripts/ops/check-contract-source-drift.mjs --profile mainnet --artifacts out`: exit 0. `depositPool`, `depositPoolV2`, `depositPoolV22`, and `aacPoolAggregatorAdapterV22` report `[deployed]`.
 - Read-only Hub RPC as cited above.
 - Differential smoke as cited above: runner executed, 24/24 sample cases failed on trace decode, Averray contracts not submitted.
 
 ## Residual risk
 
-- Live bytecode of DepositPoolV22 still uses the old `code.length == 0` adapter check until a future deploy. The source fix is not on chain.
+- Live and current `DepositPoolV22` source still use `code.length == 0` for the venue adapter. A 7702 designator is not rejected until the next pool version.
 - A 7702 wallet whose delegate reverts on native receipt can fail the first-withdrawal gas grant.
 - SIWE remains EOA-signature-only. That is unchanged by 7702 for key-holding delegated EOAs, and still excludes ERC-1271-only contract wallets.
 - Differential equivalence of these contracts against Geth remains unproven until a matching revive node binary and declarative fixtures exist.
