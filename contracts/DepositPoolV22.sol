@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {IDepositPoolVenueAdapter} from "./interfaces/IDepositPoolVenueAdapter.sol";
+import {DeployedContract} from "./lib/DeployedContract.sol";
 import {ReentrancyGuard} from "./lib/ReentrancyGuard.sol";
 import {SafeTransfer} from "./lib/SafeTransfer.sol";
 import {TreasuryPolicy} from "./TreasuryPolicy.sol";
@@ -795,7 +796,10 @@ contract DepositPoolV22 is ReentrancyGuard {
     }
 
     function _validateVenueAdapter(IDepositPoolVenueAdapter adapter_) private view {
-        if (address(adapter_).code.length == 0 || adapter_.asset() != asset || adapter_.lossReporter() == address(0)) {
+        if (
+            !DeployedContract.isDeployedContract(address(adapter_)) || adapter_.asset() != asset
+                || adapter_.lossReporter() == address(0)
+        ) {
             revert InvalidVenueAdapter();
         }
     }
