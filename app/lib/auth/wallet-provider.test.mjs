@@ -423,6 +423,29 @@ test("Hub without send permission never forwards a transaction or probes RPC", a
   assert.deepEqual(calls, []);
 });
 
+test("Hub without eth_sendTransaction refuses even if another namespace granted it", async () => {
+  const provider = {
+    isWalletConnect: true,
+    chainId: HUB_CHAIN_ID,
+    session: {
+      namespaces: {
+        [HUB_CHAIN_REFERENCE]: {
+          accounts: [`${HUB_CHAIN_REFERENCE}:${WALLET}`],
+          methods: ["personal_sign"],
+        },
+        "eip155:1": {
+          accounts: [`eip155:1:${TARGET}`],
+          methods: ["personal_sign", "eth_sendTransaction"],
+        },
+      },
+    },
+    request: async () => {
+      throw new Error("Hub send permission must be read from the Hub namespace");
+    },
+  };
+  await assert.rejects(walletModule.assertWalletCanSend(provider), refused);
+});
+
 test("pairing offers clipboard handoff without persisting or logging the link", () => {
   const source = readFileSync(new URL("../../components/auth/WalletSignInFlow.tsx", import.meta.url), "utf8");
   assert.match(source, /navigator.clipboard.writeText\(uri\)/);
