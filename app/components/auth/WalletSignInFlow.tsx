@@ -84,7 +84,7 @@ export function WalletSignInFlow({
         label="Network request declined"
         title="Switch your wallet to Polkadot Hub."
         body={wallet.errorMessage ?? "The wallet declined the requested chain."}
-        action="Retry with MetaMask mobile"
+        action="Retry with WalletConnect"
         disabled={disabled}
         onAction={() => void begin("walletconnect")}
         onBack={() => void cancel()}
@@ -137,7 +137,7 @@ export function WalletSignInFlow({
         <div className="grid gap-2 md:hidden">
           <ConnectionButton
             icon={<Smartphone />}
-            title={walletConnectPending ? "Opening MetaMask…" : "MetaMask mobile"}
+            title={walletConnectPending ? "Opening wallet…" : "Mobile wallet"}
             detail="Connect with WalletConnect"
             disabled={disabled || Boolean(preparing)}
             onClick={() => void begin("walletconnect")}
@@ -164,7 +164,7 @@ export function WalletSignInFlow({
           <ConnectionButton
             icon={<MonitorSmartphone />}
             title={walletConnectPending ? "Preparing QR…" : "Connect a mobile wallet"}
-            detail="Scan a WalletConnect QR with MetaMask mobile"
+            detail="Scan a WalletConnect QR with your wallet"
             disabled={disabled || Boolean(preparing)}
             onClick={() => void begin("walletconnect")}
           />
@@ -209,11 +209,20 @@ function ConnectionButton({
 }
 
 function PairingState({ uri, expiresAt, onCancel }: { uri: string; expiresAt: number | null; onCancel(): void }) {
+  const [copyStatus, setCopyStatus] = useState("");
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(uri);
+      setCopyStatus("Pairing link copied. Paste it only into your wallet.");
+    } catch {
+      setCopyStatus("Clipboard unavailable. Scan the QR code instead.");
+    }
+  }
   const metamaskUrl = `https://metamask.app.link/wc?uri=${encodeURIComponent(uri)}`;
   return (
     <div className="grid gap-5" data-wallet-state="pairing">
       <div>
-        <p className="eyebrow">Waiting for MetaMask</p>
+        <p className="eyebrow">Waiting for your wallet</p>
         <h2 className="mt-2 text-2xl font-semibold">Approve the connection on your phone.</h2>
         <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">
           The pairing only connects your wallet. The readable SIWE message comes next and still needs your approval.
@@ -224,6 +233,10 @@ function PairingState({ uri, expiresAt, onCancel }: { uri: string; expiresAt: nu
         <a href={metamaskUrl}>Open MetaMask mobile <ExternalLink /></a>
       </Button>
       <p className="text-xs text-[var(--muted)]" role="status">
+        {copyStatus}
+      </p>
+      <Button variant="outline" onClick={() => void copyLink()}>Copy pairing link</Button>
+      <p className="text-xs text-[var(--muted)]">
         {expiresAt ? `This pairing code expires at ${new Date(expiresAt).toLocaleTimeString()}.` : "This pairing code is time-limited."} A new code can be generated safely.
       </p>
       <Button variant="ghost" onClick={onCancel}>Cancel pairing</Button>
@@ -252,11 +265,11 @@ function SiweReview({ prepared, signing, onCancel, onSign }: { prepared: Prepare
 function WalletApprovalState({ prepared }: { prepared: PreparedSignIn }) {
   return (
     <div className="grid gap-4" data-wallet-state="siwe-wallet-approval">
-      <p className="eyebrow">Waiting for MetaMask</p>
+      <p className="eyebrow">Waiting for your wallet</p>
       <h2 className="text-2xl font-semibold">Approve the sign-in message on your phone.</h2>
       <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-[var(--radius)] border border-[var(--line)] bg-[var(--avy-paper-alt)] p-4 font-mono text-xs leading-relaxed">{prepared.message}</pre>
-      <p className="text-sm text-[var(--muted)]" role="status">The request is waiting in MetaMask. There is no background approval and no automatic re-sign.</p>
-      <p className="text-xs text-[var(--muted)]">Reject the request in MetaMask to stop this sign-in.</p>
+      <p className="text-sm text-[var(--muted)]" role="status">The request is waiting in your wallet. There is no background approval and no automatic re-sign.</p>
+      <p className="text-xs text-[var(--muted)]">Reject the request in your wallet to stop this sign-in.</p>
     </div>
   );
 }

@@ -7,7 +7,7 @@ import {
   type Address,
   type Hex,
 } from "viem";
-import { WalletChainRefusedError, type Eip1193Provider } from "@/lib/auth/wallet-provider.js";
+import { assertWalletCanSend, WalletChainRefusedError, type Eip1193Provider } from "@/lib/auth/wallet-provider.js";
 
 /**
  * C2 funding rail. Trust shape mirrors scripts/ops/post-external-bounty.mjs:
@@ -278,6 +278,7 @@ export async function ensureWalletReady(
   provider: Eip1193Provider,
   { expectedWallet, chainId }: { expectedWallet: string; chainId: number }
 ): Promise<{ account: Address }> {
+  await assertWalletCanSend(provider, chainId);
   const accounts = (await provider.request({ method: "eth_requestAccounts" })) as string[];
   const account = (accounts[0] ?? "").toLowerCase();
   if (account !== expectedWallet.toLowerCase()) {
@@ -285,6 +286,7 @@ export async function ensureWalletReady(
       `Connected wallet ${account || "(none)"} is not the signed-in poster ${expectedWallet}. Switch accounts and retry.`
     );
   }
+  if (provider.session) return { account: account as Address };
   const chainHex = `0x${chainId.toString(16)}`;
   try {
     await provider.request({ method: "wallet_switchEthereumChain", params: [{ chainId: chainHex }] });
@@ -316,6 +318,7 @@ async function send(
   to: Address,
   data: Hex
 ): Promise<Hex> {
+  await assertWalletCanSend(provider);
   const { walletClient } = clients(provider);
   return walletClient.sendTransaction({
     account,

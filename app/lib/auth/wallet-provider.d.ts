@@ -10,7 +10,7 @@ export interface Eip1193Provider {
   accounts?: string[];
   session?: {
     expiry?: number;
-    namespaces?: Record<string, { chains?: string[]; accounts?: string[] }>;
+    namespaces?: Record<string, { chains?: string[]; methods?: string[]; accounts?: string[] }>;
   };
   signer?: {
     abortPairingAttempt?(): void;
@@ -38,6 +38,7 @@ export interface ActiveWalletProvider {
   account: string | null;
 }
 
+export declare function assertWalletCanSend(provider: Eip1193Provider, targetChain?: number): Promise<void>;
 export declare const HUB_CHAIN_ID: 420420419;
 export declare const HUB_CHAIN_REFERENCE: "eip155:420420419";
 export declare const WALLET_PROVIDER_STORAGE_KEY: string;
