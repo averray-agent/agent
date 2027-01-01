@@ -5,6 +5,7 @@ import {
   cloneJsonRecord,
   filterCapabilityGrantRecords,
   filterFinalFundedJobRecords,
+  canonicalCapabilityGrantSubjectKey,
   listCapabilityGrantRecords,
   listFundedJobRecords,
   listL3PostingRefusalRecords,
@@ -1554,6 +1555,14 @@ export class MemoryStateStore {
     if (!id) return record;
     this.capabilityGrants.set(id, record);
     return record;
+  }
+
+  async touchCapabilityGrantLastUsedIfActive(id, lastUsedAt) {
+    const current = this.capabilityGrants.get(String(id ?? ""));
+    if (!current || current.status !== "active") return current;
+    const next = { ...current, lastUsedAt };
+    this.capabilityGrants.set(String(id), next);
+    return next;
   }
 
   async listCapabilityGrants({ subject, status, limit = 100, offset = 0 } = {}) {
@@ -3286,18 +3295,37 @@ export class RedisStateStore {
     });
     if (record?.subject) {
       await this.client.zAdd(
-        this.key("capability-grants-by-subject", String(record.subject).toLowerCase()),
+        this.key("capability-grants-by-subject", canonicalCapabilityGrantSubjectKey(record.subject)),
         { score: timestampScore(record?.issuedAt ?? ""), value: id }
       );
     }
     return record;
   }
 
+  async touchCapabilityGrantLastUsedIfActive(id, lastUsedAt) {
+    await this.connect();
+    const raw = await this.client.eval(
+      `local raw = redis.call('GET', KEYS[1])
+       if not raw then return false end
+       local record = cjson.decode(raw)
+       if record.status ~= 'active' then return raw end
+       record.lastUsedAt = ARGV[1]
+       local encoded = cjson.encode(record)
+       redis.call('SET', KEYS[1], encoded)
+       return encoded`,
+      {
+        keys: [this.key("capability-grant", String(id ?? ""))],
+        arguments: [String(lastUsedAt ?? "")]
+      }
+    );
+    return raw ? JSON.parse(raw) : undefined;
+  }
+
   async listCapabilityGrants({ subject, status, limit = 100, offset = 0 } = {}) {
     await this.connect();
     const { start, stop } = redisRangeFromLimitOffset(limit, offset);
     const indexKey = subject
-      ? this.key("capability-grants-by-subject", String(subject).toLowerCase())
+      ? this.key("capability-grants-by-subject", canonicalCapabilityGrantSubjectKey(subject))
       : this.key("capability-grants", "all");
     const ids = await this.client.zRange(indexKey, start, stop, { REV: true });
     const records = await Promise.all(ids.map((id) => this.getCapabilityGrant(id)));

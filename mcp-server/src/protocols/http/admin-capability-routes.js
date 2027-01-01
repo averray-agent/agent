@@ -1,6 +1,11 @@
 import { signTokenFromConfig } from "../../auth/jwt.js";
 import { listAllKnownCapabilities } from "../../auth/capabilities.js";
 import {
+  hashServiceTokenSecret,
+  isOwnerIssuedGrant,
+  normalizeOwnerServiceTokenCapabilities
+} from "../../core/owner-service-tokens.js";
+import {
   applyRevocation,
   buildCapabilityGrant,
   GRANT_STATUS,
@@ -335,27 +340,42 @@ export function createAdminCapabilityRoutes({
           grantId
         });
       }
-      const nextGrant = buildCapabilityGrant({
-        subject: current.subject,
-        capabilities: payload?.capabilities ?? current.capabilities,
-        scope: payload?.scope ?? current.scope,
-        note: payload?.note ?? current.note,
-        expiresAt: payload?.expiresAt ?? current.expiresAt,
-        issuedAt: payload?.issuedAt,
-        nonce: payload?.nonce
-      }, {
-        knownCapabilities: listAllKnownCapabilities(),
-        issuerWallet: auth.wallet
-      });
+      const ownerIssued = isOwnerIssuedGrant(current);
+      const nextCapabilities = ownerIssued
+        ? normalizeOwnerServiceTokenCapabilities(payload?.capabilities ?? current.capabilities)
+        : (payload?.capabilities ?? current.capabilities);
+      const nextGrant = {
+        ...buildCapabilityGrant({
+          subject: current.subject,
+          capabilities: nextCapabilities,
+          scope: payload?.scope ?? current.scope,
+          note: payload?.note ?? current.note,
+          expiresAt: payload?.expiresAt ?? current.expiresAt,
+          issuedAt: payload?.issuedAt,
+          nonce: payload?.nonce
+        }, {
+          knownCapabilities: listAllKnownCapabilities(),
+          issuerWallet: auth.wallet,
+          allowSs58Subjects: ownerIssued
+        }),
+        ...(ownerIssued ? { ownerIssued: true } : {}),
+        ...(ownerIssued && current.label ? { label: current.label } : {}),
+        ...(ownerIssued && (payload?.expiresAt ?? current.expiresAt ?? current.tokenExpiresAt)
+          ? { tokenExpiresAt: payload?.expiresAt ?? current.tokenExpiresAt ?? current.expiresAt }
+          : {})
+      };
       assertIssuerCanGrantCapabilities(nextGrant, auth);
       const { record: revoked } = await revokeCapabilityGrantRecord({
         grantId,
         auth,
         note: payload?.revokeNote ?? "rotated service token"
       });
+      const { token, claims } = await signServiceToken({ grant: nextGrant, payload, authConfig, signTokenFromConfigImpl });
+      if (ownerIssued) {
+        nextGrant.tokenHash = hashServiceTokenSecret(token);
+      }
       await stateStore.upsertCapabilityGrant?.(nextGrant);
       authMiddleware.invalidateCapabilityGrantCache?.(nextGrant.subject);
-      const { token, claims } = await signServiceToken({ grant: nextGrant, payload, authConfig, signTokenFromConfigImpl });
       const body = serviceTokenIssueResponse({ grant: nextGrant, token, claims, rotatedFrom: revoked });
       await storeIdempotentMutationReceipt({
         bucket: "service_token_rotate",

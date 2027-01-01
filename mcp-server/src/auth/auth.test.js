@@ -7,6 +7,7 @@ import { signToken, verifyToken } from "./jwt.js";
 import { buildSiweMessage, parseSiweMessage, verifySiweMessage } from "./siwe.js";
 import { createAuthMiddleware } from "./middleware.js";
 import { MemoryStateStore } from "../core/state-store.js";
+import { hashServiceTokenSecret } from "../core/owner-service-tokens.js";
 import { AuthenticationError, AuthorizationError, ConfigError } from "../core/errors.js";
 
 const LONG_SECRET = "x".repeat(40);
@@ -896,4 +897,135 @@ test("B-03: reads keep the 15s cache — a GET still serves the grant in that sa
   clockMs += 2_500;
   const res = await middleware(getReq, url, opts);
   assert.ok(res.capabilities.includes("jobs:lifecycle"));
+});
+
+test("owner-issued service tokens are rejected after revoke, expiry, or hash mismatch", async () => {
+  const subject = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+  const stateStore = new MemoryStateStore();
+  const authConfig = {
+    jwtBackend: "hmac",
+    secrets: [LONG_SECRET],
+    signingSecret: LONG_SECRET,
+    permissive: false,
+    strict: true
+  };
+  const middleware = createAuthMiddleware({ authConfig, stateStore, logger: silentLogger() });
+  const { token } = signToken({
+    sub: subject,
+    roles: ["service"],
+    tokenKind: "service",
+    serviceToken: true,
+    ownerIssued: true,
+    capabilityGrantId: "grant-owner"
+  }, {
+    secret: LONG_SECRET,
+    expiresInSeconds: 60
+  });
+  await stateStore.upsertCapabilityGrant({
+    id: "grant-owner",
+    subject,
+    status: "active",
+    ownerIssued: true,
+    capabilities: ["jobs:claim", "jobs:list", "jobs:preflight", "jobs:submit"],
+    issuedAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    tokenExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+    tokenHash: hashServiceTokenSecret(token),
+    issuedBy: subject
+  });
+  const request = { method: "GET", headers: { authorization: `Bearer ${token}` } };
+  const session = await middleware(request, new URL("http://localhost/jobs/preflight"));
+  assert.equal(session.wallet.toLowerCase(), subject);
+  assert.deepEqual(session.capabilities, ["jobs:claim", "jobs:list", "jobs:preflight", "jobs:submit"]);
+
+  await stateStore.upsertCapabilityGrant({
+    ...(await stateStore.getCapabilityGrant("grant-owner")),
+    status: "revoked"
+  });
+  await assert.rejects(
+    () => middleware(request, new URL("http://localhost/jobs/preflight")),
+    (error) => error instanceof AuthenticationError && error.code === "service_token_revoked"
+  );
+
+  await stateStore.upsertCapabilityGrant({
+    ...(await stateStore.getCapabilityGrant("grant-owner")),
+    status: "active",
+    expiresAt: new Date(Date.now() - 1000).toISOString(),
+    tokenExpiresAt: new Date(Date.now() - 1000).toISOString()
+  });
+  await assert.rejects(
+    () => middleware(request, new URL("http://localhost/jobs/preflight")),
+    (error) => error instanceof AuthenticationError && error.code === "service_token_expired"
+  );
+
+  await stateStore.upsertCapabilityGrant({
+    ...(await stateStore.getCapabilityGrant("grant-owner")),
+    status: "active",
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    tokenExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+    tokenHash: hashServiceTokenSecret("different-secret")
+  });
+  await assert.rejects(
+    () => middleware(request, new URL("http://localhost/jobs/preflight")),
+    (error) => error instanceof AuthenticationError && error.code === "service_token_invalid"
+  );
+});
+
+test("lastUsedAt touch cannot undo an owner or admin revoke", async () => {
+  const subject = "0xffffffffffffffffffffffffffffffffffffffff";
+  const stateStore = new MemoryStateStore();
+  const authConfig = {
+    jwtBackend: "hmac",
+    secrets: [LONG_SECRET],
+    signingSecret: LONG_SECRET,
+    permissive: false,
+    strict: true
+  };
+  const { token } = signToken({
+    sub: subject,
+    roles: ["service"],
+    tokenKind: "service",
+    serviceToken: true,
+    ownerIssued: true,
+    capabilityGrantId: "grant-race"
+  }, {
+    secret: LONG_SECRET,
+    expiresInSeconds: 60
+  });
+  const activeGrant = {
+    id: "grant-race",
+    subject,
+    status: "active",
+    ownerIssued: true,
+    capabilities: ["jobs:claim", "jobs:list", "jobs:preflight", "jobs:submit"],
+    issuedAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    tokenExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+    tokenHash: hashServiceTokenSecret(token),
+    issuedBy: subject
+  };
+
+  for (const revokedBy of [subject, "0x1111111111111111111111111111111111111111"]) {
+    await stateStore.upsertCapabilityGrant(activeGrant);
+    const stale = await stateStore.getCapabilityGrant("grant-race");
+    await stateStore.upsertCapabilityGrant({
+      ...stale,
+      status: "revoked",
+      revokedAt: new Date().toISOString(),
+      revokedBy
+    });
+    await stateStore.touchCapabilityGrantLastUsedIfActive("grant-race", new Date().toISOString());
+    const afterTouch = await stateStore.getCapabilityGrant("grant-race");
+    assert.equal(afterTouch.status, "revoked");
+    assert.equal(afterTouch.revokedBy, revokedBy);
+
+    const middleware = createAuthMiddleware({ authConfig, stateStore, logger: silentLogger() });
+    await assert.rejects(
+      () => middleware(
+        { method: "GET", headers: { authorization: `Bearer ${token}` } },
+        new URL("http://localhost/jobs/preflight")
+      ),
+      (error) => error instanceof AuthenticationError && error.code === "service_token_revoked"
+    );
+  }
 });

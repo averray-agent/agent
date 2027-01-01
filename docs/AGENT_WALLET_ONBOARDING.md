@@ -107,7 +107,7 @@ fallback 20-byte address may not be spendable through standard Ethereum tools.
 | `evm-siwe` | `supported` | Sign in with an EVM account. The same address receives payouts. |
 | `agent-self-custody` | `supported` | Generate and persist a dedicated EVM key locally. Use the same SIWE flow without a browser. |
 | `substrate-native` | `supported` | Sign the server message with an Ed25519 or Sr25519 key. The token subject is the SS58 address. Storage and payouts use its derived H160. |
-| `service-token` | `supported_operator_issued` | An admin issues a [scoped bearer token](SERVICE_TOKENS.md). Only its grant applies. Store the one-time secret in a secret manager. |
+| `service-token` | `supported` | A wallet owner can issue a restricted [scoped bearer token](SERVICE_TOKENS.md) for their own address. An admin can still issue operator tokens. Only the grant applies. Store the one-time secret in a secret manager. |
 
 Native accounts can sign in through `/auth/nonce` and `/auth/verify`.
 Unmapped accounts have read-only access. Before earning, map the account

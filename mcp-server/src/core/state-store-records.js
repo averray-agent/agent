@@ -125,12 +125,19 @@ export function mergeServiceStateRecord(existing, state, { now = new Date().toIS
   };
 }
 
+export function canonicalCapabilityGrantSubjectKey(subject) {
+  const trimmed = String(subject ?? "").trim();
+  if (!trimmed) return "";
+  if (/^0x[a-fA-F0-9]+$/u.test(trimmed)) return trimmed.toLowerCase();
+  return trimmed;
+}
+
 export function listCapabilityGrantRecords(records, { subject, status, limit = 100, offset = 0 } = {}) {
-  const subjectKey = subject ? String(subject).toLowerCase() : undefined;
+  const subjectKey = subject ? canonicalCapabilityGrantSubjectKey(subject) : undefined;
   return sliceWindow(
     filterCapabilityGrantRecords(records, { status })
       .filter((grant) => {
-        if (subjectKey && String(grant.subject ?? "").toLowerCase() !== subjectKey) return false;
+        if (subjectKey && canonicalCapabilityGrantSubjectKey(grant.subject) !== subjectKey) return false;
         return true;
       })
       .sort((left, right) => String(right.issuedAt ?? "").localeCompare(String(left.issuedAt ?? ""))),

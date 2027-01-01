@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ConflictError } from "../../core/errors.js";
+import { hashServiceTokenSecret } from "../../core/owner-service-tokens.js";
 import { createAdminCapabilityRoutes } from "./admin-capability-routes.js";
 
 const ADMIN = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -280,6 +281,33 @@ test("POST /admin/service-tokens/:id/rotate revokes the old grant and returns a 
   assert.equal(receipt.response.tokenAvailable, false);
   assert.equal("token" in receipt.response, false);
   assert.equal(calls.find(([name]) => name === "event")?.[1].topic, "service-token.rotate");
+});
+
+test("POST /admin/service-tokens/:id/rotate preserves ownerIssued and writes a new token hash", async () => {
+  const ownerGrant = {
+    ...ACTIVE_GRANT,
+    ownerIssued: true,
+    label: "owner-worker",
+    tokenHash: "b".repeat(64),
+    tokenExpiresAt: "2099-01-01T00:00:00.000Z"
+  };
+  const { response, route, store } = makeHarness({
+    grants: [ownerGrant],
+    payload: {
+      issuedAt: "2026-05-22T12:05:00.000Z",
+      nonce: "rotate-owner-token",
+      tokenTtlSeconds: 300,
+      idempotencyKey: "idem-rotate-owner"
+    }
+  });
+  const handled = await callRoute(route, response, "POST", "/admin/service-tokens/grant-existing/rotate");
+  assert.equal(handled, true);
+  assert.equal(response.statusCode, 201);
+  const next = store.get(response.body.grant.id);
+  assert.equal(next.ownerIssued, true);
+  assert.equal(next.label, "owner-worker");
+  assert.equal(next.tokenHash, hashServiceTokenSecret("service-token-secret"));
+  assert.equal(store.get("grant-existing").status, "revoked");
 });
 
 test("POST /admin/service-tokens/:id/rotate rejects a revoked grant", async () => {

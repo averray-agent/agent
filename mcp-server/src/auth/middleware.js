@@ -11,7 +11,8 @@ import {
   missingCapabilities,
   resolveCapabilities
 } from "./capabilities.js";
-import { isGrantActive, mergeGrantCapabilities } from "../core/capability-grants.js";
+import { canonicalGrantSubjectKey, grantSubjectsMatch, isGrantActive, mergeGrantCapabilities } from "../core/capability-grants.js";
+import { isOwnerIssuedGrant, serviceTokenHashMatches } from "../core/owner-service-tokens.js";
 import { buildAuthRequirementDetails } from "../core/discovery-manifest.js";
 import { parseWalletIdentity } from "../core/wallet-identity.js";
 
@@ -63,7 +64,7 @@ export function createAuthMiddleware({
   async function loadActiveGrantsFor(wallet, maxAgeMs = GRANT_CACHE_TTL_MS) {
     if (!wallet) return [];
     if (typeof stateStore?.listCapabilityGrants !== "function") return [];
-    const cacheKey = String(wallet).toLowerCase();
+    const cacheKey = canonicalGrantSubjectKey(wallet);
     const cached = grantCache.get(cacheKey);
     const nowMs = now().getTime();
     if (cached && nowMs - cached.fetchedAt < maxAgeMs) {
@@ -87,7 +88,7 @@ export function createAuthMiddleware({
     return grantCache.get(cacheKey).grants;
   }
 
-  async function expandCapabilities(claims, baseCapabilities, grantMaxAgeMs = GRANT_CACHE_TTL_MS) {
+  async function expandCapabilities(claims, baseCapabilities, grantMaxAgeMs = GRANT_CACHE_TTL_MS, presentedToken = undefined) {
     const subject = String(claims?.sub ?? "").trim();
     if (!subject) return baseCapabilities;
     // Viewer-only authority is immutable for the life of the session. A stale
@@ -101,7 +102,16 @@ export function createAuthMiddleware({
       }
       try {
         const grant = await stateStore.getCapabilityGrant(grantId);
-        if (!grant || String(grant.subject ?? "").toLowerCase() !== subject.toLowerCase()) {
+        if (!grant || !grantSubjectsMatch(grant.subject, subject)) {
+          if (isOwnerIssuedGrant(grant) || claims?.ownerIssued === true) {
+            throw new AuthenticationError("Service token grant is not valid for this subject.", "service_token_invalid");
+          }
+          return baseCapabilities;
+        }
+        if (isOwnerIssuedGrant(grant) || claims?.ownerIssued === true) {
+          assertOwnerIssuedServiceToken(grant, presentedToken, now);
+          await touchOwnerIssuedGrant(grant);
+        } else if (!isGrantActive(grant, { now })) {
           return baseCapabilities;
         }
         if (!isGrantActive(grant, { now })) {
@@ -109,6 +119,7 @@ export function createAuthMiddleware({
         }
         return mergeGrantCapabilities(baseCapabilities, [grant], { now });
       } catch (error) {
+        if (error instanceof AuthenticationError) throw error;
         logger.warn?.({ subject, grantId, error: error?.message }, "auth.service_token_grant_lookup_failed");
         return baseCapabilities;
       }
@@ -123,7 +134,7 @@ export function createAuthMiddleware({
       grantCache.clear();
       return;
     }
-    grantCache.delete(String(subject).trim().toLowerCase());
+    grantCache.delete(canonicalGrantSubjectKey(subject));
   }
 
   async function requireAuth(
@@ -243,7 +254,7 @@ export function createAuthMiddleware({
       substrateNativeMapped: substrateMapping?.mapped === true
     });
     enforceViewerReadOnly(claims, request, authDetails);
-    const capabilities = await expandCapabilities(claims, baseCapabilities, grantMaxAgeMs);
+    const capabilities = await expandCapabilities(claims, baseCapabilities, grantMaxAgeMs, token);
     enforceRole(claims, requireRole, authDetails);
     enforceCapabilities(capabilities, requiredCapabilities, authDetails);
 
@@ -271,6 +282,26 @@ export function createAuthMiddleware({
     };
   }
 
+  async function touchOwnerIssuedGrant(grant) {
+    if (!grant?.id || typeof stateStore?.upsertCapabilityGrant !== "function") return;
+    const lastUsedAt = grant.lastUsedAt ? Date.parse(grant.lastUsedAt) : 0;
+    if (Number.isFinite(lastUsedAt) && now().getTime() - lastUsedAt < 60_000) return;
+    try {
+      if (typeof stateStore.touchCapabilityGrantLastUsedIfActive === "function") {
+        await stateStore.touchCapabilityGrantLastUsedIfActive(grant.id, now().toISOString());
+        return;
+      }
+      const current = await stateStore.getCapabilityGrant?.(grant.id);
+      if (!current || current.status !== "active") return;
+      await stateStore.upsertCapabilityGrant({
+        ...current,
+        lastUsedAt: now().toISOString()
+      });
+    } catch (error) {
+      logger.warn?.({ grantId: grant.id, error: error?.message }, "auth.service_token_last_used_update_failed");
+    }
+  }
+
   requireAuth.invalidateCapabilityGrantCache = invalidateCapabilityGrantCache;
   return requireAuth;
 }
@@ -282,6 +313,19 @@ function isMutatingRequest(request) {
 
 function isServiceTokenClaims(claims = {}) {
   return claims?.serviceToken === true || claims?.tokenKind === "service";
+}
+
+function assertOwnerIssuedServiceToken(grant, presentedToken, now = () => new Date()) {
+  if (!grant || grant.status !== "active") {
+    throw new AuthenticationError("Service token has been revoked.", "service_token_revoked");
+  }
+  const expiresAt = grant.tokenExpiresAt ?? grant.expiresAt;
+  if (expiresAt && Date.parse(expiresAt) <= now().getTime()) {
+    throw new AuthenticationError("Service token has expired.", "service_token_expired");
+  }
+  if (!presentedToken || !serviceTokenHashMatches(presentedToken, grant.tokenHash)) {
+    throw new AuthenticationError("Service token secret does not match the stored hash.", "service_token_invalid");
+  }
 }
 
 function enforceRole(claims, requireRole, authDetails = undefined) {
