@@ -172,19 +172,21 @@ export function createAuthRoutes({
         event: "nonce_issued",
         at: issuedAt
       });
+      const app = authConfig.siweAppOrigins?.find(entry => entry.origin === request.headers?.origin);
+      const domain = app?.host ?? authConfig.domain;
       return respondHandled(response, 200, {
         wallet,
         nonce,
-        domain: authConfig.domain,
+        domain,
         chainId: authConfig.chainId,
         statement: SIWE_STATEMENT,
         issuedAt,
         expiresAt,
         message: buildSiweMessageImpl({
-          domain: authConfig.domain,
+          domain,
           address: wallet,
           statement: SIWE_STATEMENT,
-          uri: `https://${authConfig.domain}`,
+          uri: app?.origin ?? `https://${authConfig.domain}`,
           chainId: authConfig.chainId,
           nonce,
           issuedAt,
@@ -216,6 +218,7 @@ export function createAuthRoutes({
 
       const verified = verifySiweMessageImpl(message, signature, {
         expectedDomain: authConfig.domain,
+        appOrigins: authConfig.siweAppOrigins,
         expectedChainId: authConfig.chainId
       });
       const walletIdentity = verified.walletIdentity
