@@ -1,14 +1,12 @@
-import { randomUUID } from "node:crypto";
-
 import { signTokenFromConfig } from "../../auth/jwt.js";
 import { listAllKnownCapabilities } from "../../auth/capabilities.js";
 import {
   applyRevocation,
   buildCapabilityGrant,
-  canonicalGrantSubjectKey,
   GRANT_STATUS,
   grantSubjectsMatch
 } from "../../core/capability-grants.js";
+import { withOwnerServiceTokenWalletLock } from "../../core/owner-service-token-lock.js";
 import {
   AuthenticationError,
   AuthorizationError,
@@ -34,7 +32,9 @@ export function createOwnerServiceTokenRoutes({
   authMiddleware,
   enforceLimit,
   eventBus,
+  logger,
   ownerServiceTokenConfig = loadOwnerServiceTokenConfig(),
+  ownerServiceTokenLockTtlSeconds,
   rateLimitConfig,
   readJsonBody,
   respond,
@@ -55,54 +55,42 @@ export function createOwnerServiceTokenRoutes({
 
   async function listOwnerGrants(sessionSubject) {
     const pageSize = 200;
+    const scanLimit = 10_000;
     const grants = [];
-    for (let offset = 0; offset < 10_000; offset += pageSize) {
+    for (let offset = 0; offset < scanLimit; offset += pageSize) {
       const page = (await stateStore.listCapabilityGrants?.({
         subject: sessionSubject,
         limit: pageSize,
         offset
       })) ?? [];
       grants.push(...page);
-      if (page.length < pageSize) break;
+      if (page.length < pageSize) {
+        return grants.filter((grant) => isOwnerIssuedGrant(grant) && grantSubjectsMatch(grant.subject, sessionSubject));
+      }
+    }
+    const overflow = (await stateStore.listCapabilityGrants?.({
+      subject: sessionSubject,
+      limit: 1,
+      offset: scanLimit
+    })) ?? [];
+    if (overflow.length > 0) {
+      throw new ConflictError(
+        "This wallet has more capability grants than the owner token scan can safely count. Refusing to list or change worker tokens until the grant history is reduced.",
+        "owner_service_token_grant_scan_limit",
+        { scanLimit }
+      );
     }
     return grants.filter((grant) => isOwnerIssuedGrant(grant) && grantSubjectsMatch(grant.subject, sessionSubject));
   }
 
   async function withWalletLock(sessionSubject, operation) {
-    const lockId = `owner-service-tokens:${canonicalGrantSubjectKey(sessionSubject)}`;
-    const owner = randomUUID();
-    if (typeof stateStore.acquireClaimLock === "function") {
-      for (let attempt = 0; attempt < 50; attempt += 1) {
-        if (await stateStore.acquireClaimLock(lockId, owner, 10)) {
-          try {
-            return await operation();
-          } finally {
-            await stateStore.releaseClaimLock?.(lockId, owner);
-          }
-        }
-        await sleep(20);
-      }
-      throw new ConflictError(
-        "Another worker-token change is already in progress for this wallet.",
-        "owner_service_token_lock_busy"
-      );
-    }
-    const previous = LOCAL_WALLET_LOCKS.get(lockId) ?? Promise.resolve();
-    let release;
-    const current = new Promise((resolve) => {
-      release = resolve;
+    return withOwnerServiceTokenWalletLock({
+      stateStore,
+      sessionSubject,
+      operation,
+      logger,
+      ttlSeconds: ownerServiceTokenLockTtlSeconds
     });
-    const queued = previous.then(() => current);
-    LOCAL_WALLET_LOCKS.set(lockId, queued);
-    await previous;
-    try {
-      return await operation();
-    } finally {
-      release();
-      if (LOCAL_WALLET_LOCKS.get(lockId) === queued) {
-        LOCAL_WALLET_LOCKS.delete(lockId);
-      }
-    }
   }
 
   async function loadOwnedGrant(grantId, sessionSubject) {
@@ -356,12 +344,6 @@ const NO_STORE_HEADERS = Object.freeze({
   "cache-control": "no-store",
   pragma: "no-cache"
 });
-
-const LOCAL_WALLET_LOCKS = new Map();
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 function remainingOrDefaultTtl(grant, config) {
   const expiresAt = Date.parse(grant?.tokenExpiresAt ?? grant?.expiresAt ?? "");

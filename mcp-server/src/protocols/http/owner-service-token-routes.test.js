@@ -287,6 +287,135 @@ test("concurrent issue requests cannot exceed the active-token cap", async () =>
   assert.equal([...store.values()].filter((grant) => grant.status === "active").length, 1);
 });
 
+test("list and cap fail closed when a wallet has more than 10k grants", async () => {
+  const grants = [];
+  for (let index = 0; index < 10_001; index += 1) {
+    grants.push({
+      id: `grant-scan-${index}`,
+      subject: OWNER,
+      capabilities: ["jobs:list"],
+      issuedAt: `2026-06-01T00:00:00.${String(index).padStart(4, "0")}Z`,
+      status: "revoked",
+      ownerIssued: true
+    });
+  }
+  const { route } = makeHarness({ grants, payload: {} });
+  await assert.rejects(
+    () => callRoute(route, "GET", "/account/service-tokens"),
+    (error) => error instanceof ConflictError && error.code === "owner_service_token_grant_scan_limit"
+  );
+  await assert.rejects(
+    () => callRoute(route, "POST", "/account/service-tokens"),
+    (error) => error instanceof ConflictError && error.code === "owner_service_token_grant_scan_limit"
+  );
+});
+
+test("slow signing renews the wallet lock so a concurrent issue cannot pass the cap", async () => {
+  const { MemoryStateStore } = await import("../../core/state-store.js");
+  const store = new MemoryStateStore();
+  let releaseSign;
+  const signGate = new Promise((resolve) => {
+    releaseSign = resolve;
+  });
+  let signStarted;
+  const signing = new Promise((resolve) => {
+    signStarted = resolve;
+  });
+  const route = createOwnerServiceTokenRoutes({
+    authConfig: {
+      jwtBackend: "hmac",
+      signingSecret: "test-secret",
+      tokenTtlSeconds: 3600
+    },
+    authMiddleware: Object.assign(async () => makeAuth(), {
+      invalidateCapabilityGrantCache() {}
+    }),
+    enforceLimit: async () => {},
+    ownerServiceTokenConfig: {
+      maxActive: 1,
+      defaultTtlSeconds: 7 * 24 * 60 * 60,
+      maxTtlSeconds: 30 * 24 * 60 * 60
+    },
+    ownerServiceTokenLockTtlSeconds: 1,
+    rateLimitConfig: {
+      ownerServiceTokenIssue: { limit: 10, windowSeconds: 3600 },
+      ownerServiceTokenRotate: { limit: 10, windowSeconds: 3600 }
+    },
+    readJsonBody: async () => ({}),
+    respond: (res, statusCode, body, headers = {}) => {
+      res.statusCode = statusCode;
+      res.body = body;
+      res.headers = headers;
+    },
+    signTokenFromConfigImpl: async (claims, options) => {
+      signStarted();
+      await signGate;
+      return {
+        token: `slow-token-${claims.capabilityGrantId}`,
+        claims: { ...claims, exp: Math.floor(Date.now() / 1000) + options.expiresInSeconds }
+      };
+    },
+    stateStore: store
+  });
+
+  const first = callRoute(route, "POST", "/account/service-tokens");
+  await signing;
+  await new Promise((resolve) => setTimeout(resolve, 1_200));
+  const second = callRoute(route, "POST", "/account/service-tokens");
+  releaseSign();
+  const results = await Promise.allSettled([first, second]);
+  const fulfilled = results.filter((result) => result.status === "fulfilled" && result.value.response.statusCode === 201);
+  assert.equal(fulfilled.length, 1);
+  const active = (await store.listCapabilityGrants({ subject: OWNER, status: "active" }))
+    .filter((grant) => grant.ownerIssued);
+  assert.equal(active.length, 1);
+});
+
+test("lock release failure still returns the newly issued token", async () => {
+  const { MemoryStateStore } = await import("../../core/state-store.js");
+  const store = new MemoryStateStore();
+  const warnings = [];
+  store.releaseClaimLock = async () => {
+    throw new Error("redis release failed");
+  };
+  const route = createOwnerServiceTokenRoutes({
+    authConfig: {
+      jwtBackend: "hmac",
+      signingSecret: "test-secret",
+      tokenTtlSeconds: 3600
+    },
+    authMiddleware: Object.assign(async () => makeAuth(), {
+      invalidateCapabilityGrantCache() {}
+    }),
+    enforceLimit: async () => {},
+    logger: {
+      warn(payload, message) {
+        warnings.push({ payload, message });
+      }
+    },
+    ownerServiceTokenConfig: {
+      maxActive: 3,
+      defaultTtlSeconds: 7 * 24 * 60 * 60,
+      maxTtlSeconds: 30 * 24 * 60 * 60
+    },
+    rateLimitConfig: {
+      ownerServiceTokenIssue: { limit: 10, windowSeconds: 3600 },
+      ownerServiceTokenRotate: { limit: 10, windowSeconds: 3600 }
+    },
+    readJsonBody: async () => ({}),
+    respond: (res, statusCode, body, headers = {}) => {
+      res.statusCode = statusCode;
+      res.body = body;
+      res.headers = headers;
+    },
+    stateStore: store
+  });
+  const { response } = await callRoute(route, "POST", "/account/service-tokens");
+  assert.equal(response.statusCode, 201);
+  assert.equal(typeof response.body.token, "string");
+  assert.equal(warnings.some((entry) => entry.message === "owner_service_token.lock_release_failed"), true);
+});
+
 test("concurrent rotate requests leave only one live secret", async () => {
   const { route, store } = makeHarness({ payload: { label: "rotate-race" } });
   const issued = await callRoute(route, "POST", "/account/service-tokens");

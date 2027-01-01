@@ -371,7 +371,7 @@ node() {
     });
     assert.equal(result.status, 42, `Redis test failure was swallowed: ${result.stderr}`);
     assert.equal((await readFile(log, "utf8")).trim(),
-      "redis://127.0.0.1:16381 --test mcp-server/src/services/verify-authorization-reservation.test.js mcp-server/src/services/verify-receipt-signing.test.js mcp-server/src/services/github-repository-identity-backfill.test.js");
+      "redis://127.0.0.1:16381 --test mcp-server/src/services/verify-authorization-reservation.test.js mcp-server/src/services/verify-receipt-signing.test.js mcp-server/src/services/github-repository-identity-backfill.test.js mcp-server/src/core/owner-service-token-redis.test.js");
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
