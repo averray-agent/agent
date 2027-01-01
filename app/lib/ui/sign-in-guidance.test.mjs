@@ -55,3 +55,10 @@ test("SIWE expiry and wallet-pairing expiry are separate, user-action surfaces",
   assert.match(walletSignInFlow, /No signature was made\./u);
   assert.doesNotMatch(`${signInPage}\n${walletSignInFlow}\n${walletSessionNotice}`, /link your account/iu);
 });
+
+test("multi-wallet sign-in shows a picker and keeps Cancel available while waiting", () => {
+  assert.match(walletSignInFlow, /data-wallet-state="wallet-picker"/u);
+  assert.match(walletSignInFlow, /wallet\.injectedWallets\.length > 1/u);
+  assert.match(walletSignInFlow, /<Button size="lg" variant="ghost" onClick=\{onCancel\}>Cancel<\/Button>/u);
+  assert.doesNotMatch(walletSignInFlow, /variant="ghost" disabled=\{signing\} onClick=\{onCancel\}/u);
+});

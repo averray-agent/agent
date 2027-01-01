@@ -13,8 +13,22 @@ export declare function prepareSiwe(input: {
   nonceUrl: string;
 }): Promise<PreparedSiwe>;
 
+export declare const SIWE_SIGN_TIMEOUT_MS: 90000;
+
+export declare class WalletSignTimeoutError extends Error {
+  code: "wallet_sign_timeout";
+}
+
+export declare class WalletSignCancelledError extends Error {
+  code: "wallet_sign_cancelled";
+}
+
+export declare function encodePersonalSignMessage(message: string): string;
+
 export declare function completeSiwe(input: {
   prepared: PreparedSiwe;
   fetcher: typeof fetch;
   verifyUrl: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<AuthSession>;

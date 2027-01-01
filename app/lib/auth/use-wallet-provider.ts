@@ -21,6 +21,8 @@ const serverSnapshot: WalletProviderSnapshot = {
   pairingExpiresAt: null,
   sessionExpiresAt: null,
   injectedAvailable: false,
+  injectedWallets: [],
+  selectedWalletId: null,
   walletConnectAvailable: false,
   errorCode: null,
   errorMessage: null,

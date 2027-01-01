@@ -31,11 +31,11 @@ export interface PreparedSignIn extends PreparedSiwe {
   kind: WalletProviderKind;
 }
 
-export async function prepareSignIn(kind?: WalletProviderKind): Promise<PreparedSignIn> {
+export async function prepareSignIn(kind?: WalletProviderKind, walletId?: string): Promise<PreparedSignIn> {
   if (typeof window === "undefined") {
     throw new Error("prepareSignIn() must run in the browser");
   }
-  const active = await connectWallet(kind);
+  const active = await connectWallet(kind, walletId);
   const prepared = await prepareSiwe({
     provider: active.provider,
     fetcher: fetch,
@@ -44,11 +44,16 @@ export async function prepareSignIn(kind?: WalletProviderKind): Promise<Prepared
   return { ...prepared, kind: active.kind };
 }
 
-export async function completeSignIn(prepared: PreparedSignIn): Promise<AuthSession> {
+export async function completeSignIn(
+  prepared: PreparedSignIn,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<AuthSession> {
   const session = await completeSiwe({
     prepared,
     fetcher: fetch,
     verifyUrl: apiUrl("/auth/verify"),
+    timeoutMs: options.timeoutMs,
+    signal: options.signal,
   });
 
   writeSession(session);

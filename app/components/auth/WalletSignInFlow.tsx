@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, ExternalLink, MonitorSmartphone, ShieldCheck, Smartphone, Wallet } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -10,8 +10,10 @@ import { completeSignIn, prepareSignIn, type PreparedSignIn } from "@/lib/auth/s
 import {
   cancelWalletPairing,
   WalletPairingCancelledError,
+  type InjectedWalletInfo,
   type WalletProviderKind,
 } from "@/lib/auth/wallet-provider.js";
+import { WalletSignCancelledError } from "@/lib/auth/siwe-core.js";
 import { useWalletConnection } from "@/lib/auth/use-wallet-provider";
 import type { AuthSession } from "@/lib/auth/token-store";
 
@@ -28,15 +30,25 @@ export function WalletSignInFlow({
   const [prepared, setPrepared] = useState<PreparedSignIn | null>(null);
   const [preparing, setPreparing] = useState<WalletProviderKind | null>(null);
   const [signing, setSigning] = useState(false);
+  const [pickingWallet, setPickingWallet] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const signAbort = useRef<AbortController | null>(null);
+  const signGeneration = useRef(0);
 
-  async function begin(kind: WalletProviderKind) {
+  async function begin(kind: WalletProviderKind, walletId?: string) {
     if (disabled) return;
+    if (kind === "injected" && !walletId && wallet.injectedWallets.length > 1) {
+      setError(null);
+      setPrepared(null);
+      setPickingWallet(true);
+      return;
+    }
     setError(null);
     setPrepared(null);
+    setPickingWallet(false);
     setPreparing(kind);
     try {
-      setPrepared(await prepareSignIn(kind));
+      setPrepared(await prepareSignIn(kind, walletId));
     } catch (cause) {
       if (!(cause instanceof WalletPairingCancelledError)) {
         setError(cause instanceof Error ? cause.message : "Wallet connection failed.");
@@ -47,8 +59,13 @@ export function WalletSignInFlow({
   }
 
   async function cancel() {
+    signGeneration.current += 1;
+    signAbort.current?.abort();
+    signAbort.current = null;
+    setSigning(false);
     setPrepared(null);
     setPreparing(null);
+    setPickingWallet(false);
     setError(null);
     if (wallet.status === "pairing" || wallet.status === "connecting") {
       await cancelWalletPairing();
@@ -57,14 +74,29 @@ export function WalletSignInFlow({
 
   async function sign() {
     if (!prepared) return;
+    const generation = signGeneration.current + 1;
+    signGeneration.current = generation;
+    const controller = new AbortController();
+    signAbort.current = controller;
     setSigning(true);
     setError(null);
     try {
-      onSignedIn(await completeSignIn(prepared));
+      const session = await completeSignIn(prepared, { signal: controller.signal });
+      if (generation !== signGeneration.current) return;
+      onSignedIn(session);
     } catch (cause) {
+      if (generation !== signGeneration.current) return;
+      if (cause instanceof WalletSignCancelledError) {
+        setPrepared(null);
+        setError(null);
+        return;
+      }
       setError(cause instanceof Error ? cause.message : "Wallet sign-in failed.");
     } finally {
-      setSigning(false);
+      if (generation === signGeneration.current) {
+        setSigning(false);
+        signAbort.current = null;
+      }
     }
   }
 
@@ -108,9 +140,20 @@ export function WalletSignInFlow({
 
   if (prepared) {
     return signing && prepared.kind === "walletconnect" ? (
-      <WalletApprovalState prepared={prepared} />
+      <WalletApprovalState prepared={prepared} onCancel={() => void cancel()} />
     ) : (
-      <SiweReview prepared={prepared} signing={signing} onCancel={() => void cancel()} onSign={() => void sign()} />
+      <SiweReview prepared={prepared} signing={signing} error={error} onCancel={() => void cancel()} onSign={() => void sign()} />
+    );
+  }
+
+  if (pickingWallet) {
+    return (
+      <WalletPicker
+        wallets={wallet.injectedWallets}
+        disabled={disabled || Boolean(preparing)}
+        onPick={(walletId) => void begin("injected", walletId)}
+        onCancel={() => void cancel()}
+      />
     );
   }
 
@@ -244,7 +287,7 @@ function PairingState({ uri, expiresAt, onCancel }: { uri: string; expiresAt: nu
   );
 }
 
-function SiweReview({ prepared, signing, onCancel, onSign }: { prepared: PreparedSignIn; signing: boolean; onCancel(): void; onSign(): void }) {
+function SiweReview({ prepared, signing, error, onCancel, onSign }: { prepared: PreparedSignIn; signing: boolean; error: string | null; onCancel(): void; onSign(): void }) {
   return (
     <div className="grid gap-4" data-wallet-state="siwe-review">
       <div>
@@ -254,22 +297,71 @@ function SiweReview({ prepared, signing, onCancel, onSign }: { prepared: Prepare
       </div>
       <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-[var(--radius)] border border-[var(--line)] bg-[var(--avy-paper-alt)] p-4 font-mono text-xs leading-relaxed text-[var(--ink)]">{prepared.message}</pre>
       <p className="text-xs leading-relaxed text-[var(--muted)]">Signing proves this wallet controls the session. It does not send a transaction or grant custody.</p>
+      {error ? <p className="rounded-[var(--radius)] bg-[var(--warn-soft)] px-4 py-3 text-sm text-[var(--warn)]" role="alert">{error}</p> : null}
       <div className="flex flex-wrap gap-2">
         <Button size="lg" disabled={signing} onClick={onSign}>{signing ? "Waiting for wallet…" : "Sign this message"}</Button>
-        <Button size="lg" variant="ghost" disabled={signing} onClick={onCancel}>Cancel</Button>
+        <Button size="lg" variant="ghost" onClick={onCancel}>Cancel</Button>
       </div>
     </div>
   );
 }
 
-function WalletApprovalState({ prepared }: { prepared: PreparedSignIn }) {
+function WalletApprovalState({ prepared, onCancel }: { prepared: PreparedSignIn; onCancel(): void }) {
   return (
     <div className="grid gap-4" data-wallet-state="siwe-wallet-approval">
       <p className="eyebrow">Waiting for your wallet</p>
       <h2 className="text-2xl font-semibold">Approve the sign-in message on your phone.</h2>
       <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-[var(--radius)] border border-[var(--line)] bg-[var(--avy-paper-alt)] p-4 font-mono text-xs leading-relaxed">{prepared.message}</pre>
       <p className="text-sm text-[var(--muted)]" role="status">The request is waiting in your wallet. There is no background approval and no automatic re-sign.</p>
-      <p className="text-xs text-[var(--muted)]">Reject the request in your wallet to stop this sign-in.</p>
+      <p className="text-xs text-[var(--muted)]">Reject the request in your wallet, or cancel here to stop waiting.</p>
+      <Button variant="ghost" onClick={onCancel}>Cancel</Button>
+    </div>
+  );
+}
+
+function WalletPicker({
+  wallets,
+  disabled,
+  onPick,
+  onCancel,
+}: {
+  wallets: InjectedWalletInfo[];
+  disabled: boolean;
+  onPick(walletId: string): void;
+  onCancel(): void;
+}) {
+  return (
+    <div className="grid gap-4" data-wallet-state="wallet-picker">
+      <div>
+        <Badge tone="success">Choose a wallet</Badge>
+        <h2 className="mt-4 text-2xl font-semibold">More than one wallet is available.</h2>
+        <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">
+          Select the wallet that should open the sign-in prompt.
+        </p>
+      </div>
+      <div className="grid gap-2">
+        {wallets.map((entry) => (
+          <button
+            key={entry.uuid}
+            type="button"
+            className="flex min-h-[60px] items-center gap-3 rounded-[var(--radius)] border border-[var(--line)] bg-[var(--paper-solid)] px-4 py-3 text-left hover:border-[var(--line-strong)] disabled:cursor-not-allowed disabled:opacity-50"
+            disabled={disabled}
+            onClick={() => onPick(entry.uuid)}
+          >
+            {entry.icon ? (
+              // EIP-6963 requires icons to render through <img> so SVG data URIs cannot execute script.
+              <img src={entry.icon} alt="" className="h-9 w-9 shrink-0 rounded-[var(--radius)]" />
+            ) : (
+              <span className="grid h-9 w-9 shrink-0 place-items-center rounded-[var(--radius)] bg-[var(--paper)] text-[var(--accent)]"><Wallet className="h-4 w-4" /></span>
+            )}
+            <span className="min-w-0">
+              <strong className="block text-sm">{entry.name}</strong>
+              <span className="mt-0.5 block text-xs text-[var(--muted)]">{entry.rdns}</span>
+            </span>
+          </button>
+        ))}
+      </div>
+      <Button variant="ghost" onClick={onCancel}><ArrowLeft />Back</Button>
     </div>
   );
 }

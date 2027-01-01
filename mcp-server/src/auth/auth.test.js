@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Wallet } from "ethers";
+import { Wallet, getBytes, hexlify, toUtf8Bytes } from "ethers";
 
 import { loadAuthConfig, resolveRoles, hasRole } from "./config.js";
 import { signToken, verifyToken } from "./jwt.js";
@@ -132,6 +132,36 @@ test("verifySiweMessage recovers signer and validates fields", async () => {
   const verified = verifySiweMessage(message, signature, { expectedDomain: "example.com", expectedChainId: 1 });
   assert.equal(verified.recoveredAddress, wallet.address);
   assert.equal(verified.nonce, "nonce-xyz");
+});
+
+test("verifySiweMessage accepts personal_sign over utf8 text or hex-decoded bytes", async () => {
+  const wallet = Wallet.createRandom();
+  const message = buildSiweMessage({
+    domain: "example.com",
+    address: wallet.address,
+    statement: "Sign in.",
+    uri: "https://example.com",
+    chainId: 1,
+    nonce: "nonce-hex",
+    issuedAt: new Date().toISOString()
+  });
+  const utf8Signature = await wallet.signMessage(message);
+  const hexPayload = hexlify(toUtf8Bytes(message));
+  const hexDecodedSignature = await wallet.signMessage(getBytes(hexPayload));
+  const hexAsTextSignature = await wallet.signMessage(hexPayload);
+
+  assert.equal(
+    verifySiweMessage(message, utf8Signature, { expectedDomain: "example.com", expectedChainId: 1 }).recoveredAddress,
+    wallet.address
+  );
+  assert.equal(
+    verifySiweMessage(message, hexDecodedSignature, { expectedDomain: "example.com", expectedChainId: 1 }).recoveredAddress,
+    wallet.address
+  );
+  assert.throws(
+    () => verifySiweMessage(message, hexAsTextSignature, { expectedDomain: "example.com", expectedChainId: 1 }),
+    (error) => error instanceof AuthenticationError && error.code === "siwe_signature_mismatch"
+  );
 });
 
 test("verifySiweMessage rejects domain mismatch", async () => {

@@ -18,6 +18,13 @@ export interface Eip1193Provider {
   };
 }
 
+export interface InjectedWalletInfo {
+  uuid: string;
+  name: string;
+  icon: string;
+  rdns: string;
+}
+
 export interface WalletProviderSnapshot {
   availability: WalletProviderAvailability;
   status: WalletConnectionStatus;
@@ -27,6 +34,8 @@ export interface WalletProviderSnapshot {
   pairingExpiresAt: number | null;
   sessionExpiresAt: number | null;
   injectedAvailable: boolean;
+  injectedWallets: InjectedWalletInfo[];
+  selectedWalletId: string | null;
   walletConnectAvailable: boolean;
   errorCode: string | null;
   errorMessage: string | null;
@@ -48,12 +57,13 @@ export declare class WalletConnectDisabledError extends Error { code: "walletcon
 export declare class WalletChainRefusedError extends Error { code: "wallet_chain_refused"; }
 export declare class WalletPairingExpiredError extends Error { code: "wallet_pairing_expired"; }
 export declare class WalletPairingCancelledError extends Error { code: "wallet_pairing_cancelled"; }
+export declare class WalletSelectionRequiredError extends Error { code: "wallet_selection_required"; }
 
 export declare function createWalletProviderController(options?: Record<string, unknown>): {
   subscribe(listener: (snapshot: WalletProviderSnapshot) => void): () => void;
   getSnapshot(): WalletProviderSnapshot;
   inspect(): WalletProviderSnapshot;
-  connect(kind?: WalletProviderKind): Promise<ActiveWalletProvider>;
+  connect(kind?: WalletProviderKind, walletId?: string): Promise<ActiveWalletProvider>;
   restore(): Promise<ActiveWalletProvider | null>;
   getActive(): Promise<ActiveWalletProvider>;
   cancelPairing(): Promise<void>;
@@ -64,7 +74,8 @@ export declare function createWalletProviderController(options?: Record<string, 
 export declare const subscribeWalletProvider: (listener: (snapshot: WalletProviderSnapshot) => void) => () => void;
 export declare const getWalletProviderSnapshot: () => WalletProviderSnapshot;
 export declare const inspectWalletProviders: () => WalletProviderSnapshot;
-export declare const connectWallet: (kind?: WalletProviderKind) => Promise<ActiveWalletProvider>;
+export declare const connectWallet: (kind?: WalletProviderKind, walletId?: string) => Promise<ActiveWalletProvider>;
+export declare const discoverInjectedWallets: () => InjectedWalletInfo[];
 export declare const restoreWalletProvider: () => Promise<ActiveWalletProvider | null>;
 export declare const getActiveWalletProvider: () => Promise<ActiveWalletProvider>;
 export declare const cancelWalletPairing: () => Promise<void>;
