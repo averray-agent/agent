@@ -304,14 +304,23 @@ test("poster withdrawal guidance distinguishes failed liquid funding from succee
   const payload = await makeService().getPosterOnboarding();
 
   assert.deepEqual(payload.posterFacts.withdrawal, {
-    httpRouteAvailable: false,
+    httpRouteAvailable: true,
     explanation:
-      "Recovery depends on funding state. After funding fails, the deposit remains in AgentAccountCore liquid and the poster can withdraw it immediately. After funding succeeds, AgentAccountCore.withdraw cannot release reserved funds; the recorded poster can cancel an Open job after 1h for an instant refund.",
+      "Recovery depends on funding state. After funding fails, the deposit remains in AgentAccountCore liquid and the poster can request unsigned withdrawal templates from POST /account/withdraw/transactions or buildWithdrawTransactions, then sign and broadcast them. After funding succeeds, AgentAccountCore.withdraw cannot release reserved funds; the recorded poster can cancel an Open job after 1h for an instant refund.",
+    http: {
+      method: "POST",
+      path: "/account/withdraw/transactions",
+      authorization: "authenticated bearer token with account:read"
+    },
+    mcp: {
+      tool: "buildWithdrawTransactions",
+      authorization: "authenticated bearer token with account:read"
+    },
     whenFundingFailed: {
       positionState: "liquid",
       withdrawalAvailable: true,
       operatorRequired: false,
-      action: "Withdraw the liquid amount directly from the poster wallet on chain."
+      action: "Request unsigned withdrawal templates for the liquid amount, then sign and broadcast them from the poster wallet."
     },
     whenFundingSucceeded: {
       positionState: "reserved",
@@ -332,7 +341,7 @@ test("poster withdrawal guidance distinguishes failed liquid funding from succee
       requiresPosterGas: true
     }
   });
-  assert.match(payload.posterFacts.withdrawal.explanation, /fails.*liquid.*immediately/iu);
+  assert.match(payload.posterFacts.withdrawal.explanation, /fails.*liquid.*POST \/account\/withdraw\/transactions/iu);
   assert.match(payload.posterFacts.withdrawal.explanation, /succeeds.*cannot release reserved/iu);
 });
 
@@ -425,7 +434,19 @@ test("worker onboarding publishes accountFunding from the canonical selfDeposit 
     recipient: "msg.sender (the worker wallet)",
     requiresWorkerGas: true
   });
-  assert.equal(payload.withdrawal.httpRouteAvailable, false);
+  assert.equal(payload.withdrawal.httpRouteAvailable, true);
+  assert.deepEqual(payload.withdrawal.http, {
+    method: "POST",
+    path: "/account/withdraw/transactions",
+    authorization: "authenticated bearer token with account:read"
+  });
+  assert.deepEqual(payload.withdrawal.mcp, {
+    tool: "buildWithdrawTransactions",
+    authorization: "authenticated bearer token with account:read"
+  });
+  assert.match(payload.withdrawal.explanation, /POST \/account\/withdraw\/transactions/u);
+  assert.match(payload.withdrawal.explanation, /buildWithdrawTransactions/u);
+  assert.match(payload.withdrawal.explanation, /signs, pays DOT gas, and broadcasts/u);
   assert.equal(payload.submissionValidation.path, "/jobs/validate-submission");
   assert.equal(payload.submissionValidation.requiresAuth, false);
   assert.equal(payload.submissionValidation.when, "before_claim_or_submit");
