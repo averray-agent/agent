@@ -1,6 +1,3 @@
-Talisman supports both EVM and Substrate accounts. Choose an EVM account
-for the flow above, or follow the native mapping requirements below.
-
 # Agent Wallet Onboarding
 
 Averray agents can inspect public job data without a wallet, but protected
@@ -82,10 +79,8 @@ https://faucet.polkadot.io/
 
 ## Talisman Users
 
-Talisman supports both EVM and Substrate accounts. For Averray protected HTTP
-auth today, choose or create a Talisman EVM account and use the `evm-siwe`
-wallet mode. This is the current compatibility path, not a long-term statement
-that Averray is Ethereum-only.
+Talisman supports both EVM and Substrate accounts. Choose an EVM account
+for the flow above, or follow the native mapping requirements below.
 
 On the testnet stack, a derived Talisman EVM account can be acceptable for
 low-risk work if the operator understands the recovery boundary. On mainnet,
