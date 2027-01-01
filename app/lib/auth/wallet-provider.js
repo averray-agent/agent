@@ -122,7 +122,7 @@ function pairingExpiryFromUri(uri, now) {
 
 const OPTIONAL_CHAINS = [HUB_CHAIN_ID, 1];
 const pairedProviders = new WeakSet();
-const SIGN_ONLY = "This wallet can sign in but can't send transactions on Polkadot Hub. Use MetaMask or a browser wallet.";
+const SIGN_ONLY = "This connection can sign in but can't send transactions on Polkadot Hub. Add the Polkadot Hub network in your wallet and connect again, or use a browser wallet.";
 
 function approvedAccounts(provider) {
   return Object.entries(provider.session?.namespaces ?? {}).flatMap(([key, namespace]) =>
@@ -153,6 +153,11 @@ export async function assertWalletCanSend(provider, targetChain = HUB_CHAIN_ID) 
   if (!pairedProviders.has(provider) && !provider.session && !provider.isWalletConnect) return;
   const allowed = approvedAccounts(provider).some(({ account, namespace }) =>
     account.startsWith(HUB_CHAIN_REFERENCE + ":") && namespace.methods?.includes("eth_sendTransaction"));
+  // A mobile wallet can announce its current network after pairing or restore.
+  if (allowed && targetChain === HUB_CHAIN_ID &&
+      provider.chainId != null && Number(provider.chainId) !== HUB_CHAIN_ID) {
+    await selectSessionAccount(provider);
+  }
   if (!allowed || targetChain !== HUB_CHAIN_ID ||
       (provider.chainId != null && Number(provider.chainId) !== HUB_CHAIN_ID) ||
       Number(await provider.request({ method: "eth_chainId" })) !== HUB_CHAIN_ID) {

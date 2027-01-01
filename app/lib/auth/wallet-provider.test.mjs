@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { EventEmitter } from "node:events";
+import { Interface } from "ethers";
 
 import { claimActionReadiness } from "../work/claim-readiness.js";
 import { withdrawalTransactionFromIntent } from "../work/wallet-transaction.js";
@@ -90,7 +92,8 @@ function makeController({ provider = new MockProvider(), storage = new MemorySto
       initOptions = options;
       return provider;
     },
-    schedule,
+    // A failed assertion before disconnect must not keep the test process alive.
+    schedule: schedule ?? ((fn, delay) => setTimeout(fn, delay).unref()),
   });
   return { controller, provider, storage, getInitOptions: () => initOptions };
 }
@@ -264,7 +267,7 @@ function loadFunding() {
   return exports;
 }
 const funding = loadFunding();
-const refused = { message: "This wallet can sign in but can't send transactions on Polkadot Hub. Use MetaMask or a browser wallet." };
+const refused = { message: "This connection can sign in but can't send transactions on Polkadot Hub. Add the Polkadot Hub network in your wallet and connect again, or use a browser wallet." };
 
 function installed(chains, methods, restore = false) {
   const storage = new MemoryStorage();
@@ -273,7 +276,7 @@ function installed(chains, methods, restore = false) {
   const accounts = chains.map(id => `eip155:${id}:${id === 1 ? TARGET : WALLET}`);
   const session = { namespaces: { eip155: { accounts, chains: chains.map(id => "eip155:" + id), methods } } };
   const calls = [];
-  const signer = {
+  const signer = Object.assign(new EventEmitter(), {
     client: { core: { relayer: { connected: restore }, storage: { setItem() {} } } },
     session: restore ? session : undefined,
     chain: "eip155:" + chains[0],
@@ -284,16 +287,18 @@ function installed(chains, methods, restore = false) {
       if (method === "eth_chainId") return Number(this.chain.split(":")[1]);
       if (["eth_accounts", "eth_requestAccounts"].includes(method)) return accounts
         .filter(item => item.startsWith(this.chain + ":")).map(item => item.split(":")[2]);
+      if (method === "wallet_switchEthereumChain") { this.chain = chain; return null; }
       if (method === "personal_sign") return "signed";
       if (method === "eth_sendTransaction") return "sent";
       throw new Error(method);
     }
-  };
+  });
   const controller = createWalletProviderController({
     projectId: "test", walletConnectEnabled: true, storage: () => storage,
     createWalletConnectProvider: async options => {
       provider.rpc = provider.getRpcConfig(options);
       provider.signer = signer;
+      provider.registerEventListeners();
       provider.chainId = chains[0];
       if (restore) provider.setAccounts(accounts);
       return provider;
@@ -330,7 +335,51 @@ test("installed WalletConnect sends only optional namespaces and a sign-only ses
   }
 });
 
+function changeToEthereum({ signer, provider, calls }) {
+  signer.emit("session_event", { params: { chainId: "eip155:1", event: { name: "chainChanged", data: 1 } } });
+  assert.equal(provider.chainId, 1);
+  calls.length = 0;
+}
+
+const sends = {
+  ruling({ controller, provider }) {
+    const decoded = { jobId: "0x" + "11".repeat(32), workerPayout: "1", reasonCode: "0x" + "22".repeat(32), metadataURI: "" };
+    const abi = new Interface(["function resolveDispute(bytes32,uint256,bytes32,string)"]);
+    const common = { chainId: HUB_CHAIN_ID, arbitrator: WALLET, preparationId: "current" };
+    return sendPreparedArbitration({
+      provider, sendTransaction: controller.sendTransaction,
+      prepared: { ...common, to: TARGET, decoded, data: abi.encodeFunctionData("resolveDispute", Object.values(decoded)) },
+      getLive: async () => ({ ...common, state: 5, escrow: TARGET, remainingPayoutRaw: "1" })
+    });
+  },
+  async deposit({ controller, provider }) {
+    const { account } = await funding.ensureWalletReady(provider, { expectedWallet: WALLET, chainId: HUB_CHAIN_ID });
+    return controller.sendTransaction({ from: account, to: TARGET });
+  },
+  funding({ provider }) {
+    return funding.sendApprove(provider, WALLET, TARGET, TARGET, 1n);
+  }
+};
+
 for (const restore of [false, true]) {
+  for (const [name, send] of Object.entries(sends)) {
+    test(name + " reselects only an approved Hub after chainChanged on " + (restore ? "restore" : "pairing"), async () => {
+      for (const chains of [[1], [1, HUB_CHAIN_ID]]) {
+        const fixture = installed(chains, ["personal_sign", "eth_sendTransaction"], restore);
+        const { controller, calls } = fixture;
+        await (restore ? controller.restore() : controller.connect("walletconnect"));
+        changeToEthereum(fixture);
+        if (chains.length === 1) {
+          await assert.rejects(send(fixture), refused);
+          assert.deepEqual(calls, []);
+        } else {
+          await send(fixture);
+          assert.deepEqual(calls.filter(([method]) => method === "eth_sendTransaction"),
+            [["eth_sendTransaction", HUB_CHAIN_REFERENCE]]);
+        }
+      }
+    });
+  }
   test("Hub is selected on both provider layers " + (restore ? "after restore" : "after pairing"), async () => {
     const { controller, provider, signer, calls } = installed([1, HUB_CHAIN_ID], ["personal_sign", "eth_sendTransaction"], restore);
     const active = await (restore ? controller.restore() : controller.connect("walletconnect"));
@@ -354,6 +403,17 @@ for (const restore of [false, true]) {
     assert.deepEqual(calls, []);
   });
 }
+
+test("chainChanged cannot trigger reselection without send permission or for another target", async () => {
+  for (const [methods, target] of [[["personal_sign"], HUB_CHAIN_ID], [["personal_sign", "eth_sendTransaction"], 1]]) {
+    const fixture = installed([1, HUB_CHAIN_ID], methods);
+    await fixture.controller.connect("walletconnect");
+    changeToEthereum(fixture);
+    await assert.rejects(walletModule.assertWalletCanSend(fixture.provider, target), refused);
+    assert.equal(fixture.provider.chainId, 1);
+    assert.deepEqual(fixture.calls, []);
+  }
+});
 
 test("Hub without send permission never forwards a transaction or probes RPC", async () => {
   const { controller, calls } = installed([HUB_CHAIN_ID], ["personal_sign"]);
