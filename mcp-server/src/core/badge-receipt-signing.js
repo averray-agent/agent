@@ -10,7 +10,6 @@ import { jwsRawFromDer, jwsRawToDer } from "../auth/jws-ecdsa.js";
 import { parseP256Spki } from "../auth/p256-spki.js";
 
 export const BADGE_RECEIPT_JWS_ALG = "ES256";
-export const BADGE_RECEIPT_DEFAULT_ALG = BADGE_RECEIPT_JWS_ALG;
 export const BADGE_RECEIPT_JWS_TYP = "averray-badge-receipt+jws";
 export const BADGE_RECEIPT_JWKS_PATH = "/.well-known/badge-receipt-jwks.json";
 
@@ -260,14 +259,18 @@ export class KmsBadgeReceiptSigner {
 /**
  * Resolve the receipt signature algorithm identifier.
  *
- * New signed receipts MUST set `alg` to the current scheme (`ES256`).
- * Legacy signed receipts may omit `alg`; verifiers treat that absence as
- * the current default. Any other present value is rejected so a future
- * PQ or hybrid algorithm cannot be silently interpreted as ES256.
+ * Signed receipts MUST set `alg` to the current scheme (`ES256`). A missing
+ * identifier is rejected: receipt verification has required ES256 since
+ * signing was introduced, and JWS requires `alg` in the protected header.
+ * Unknown values are rejected so a future PQ or hybrid algorithm cannot be
+ * silently interpreted as ES256.
  */
 export function resolveBadgeReceiptSignatureAlg(value) {
   if (value === undefined || value === null) {
-    return { ok: true, alg: BADGE_RECEIPT_DEFAULT_ALG, defaulted: true };
+    return {
+      ok: false,
+      error: `Receipt signature is missing the required algorithm identifier. Signed receipts must set alg to ${BADGE_RECEIPT_JWS_ALG}.`,
+    };
   }
   if (typeof value !== "string" || value.trim() === "") {
     return { ok: false, error: "Receipt signature algorithm identifier is malformed." };
@@ -279,7 +282,7 @@ export function resolveBadgeReceiptSignatureAlg(value) {
       error: `Unsupported receipt signature algorithm ${JSON.stringify(alg)}. Averray currently verifies ${BADGE_RECEIPT_JWS_ALG}; unknown algorithms are rejected.`,
     };
   }
-  return { ok: true, alg, defaulted: false };
+  return { ok: true, alg };
 }
 
 export function inspectBadgeReceiptSignature(document, jwk) {
@@ -330,7 +333,7 @@ export function inspectBadgeReceiptSignature(document, jwk) {
     const raw = Buffer.from(segments[2], "base64url");
     const valid = verifier.verify(createPublicKey({ key: jwk, format: "jwk" }), jwsRawToDer(new Uint8Array(raw)));
     return valid
-      ? { ok: true, alg: signatureAlg.alg, defaulted: signatureAlg.defaulted }
+      ? { ok: true, alg: signatureAlg.alg }
       : { ok: false, error: "Signature does not match the canonical receipt document." };
   } catch {
     return { ok: false, error: "Receipt signature verification failed." };

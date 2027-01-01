@@ -34,9 +34,9 @@ practice that this change did not inspect live.
    transfers, credit vesting attestations, and external schema
    registration cannot accept ML-DSA or hybrid signatures without new
    contract versions.
-5. **Receipts are the first algorithm-agile surface.** New signed
-   receipts emit `signature.alg = "ES256"`. Verifiers treat a missing
-   `alg` as ES256 and reject unknown identifiers.
+5. **Receipts are the first algorithm-agile surface.** Signed receipts
+   emit `signature.alg = "ES256"`. Verifiers require that identifier and
+   reject a missing or unknown `alg`.
 
 ## 1. SIWE / session auth (EVM)
 
@@ -167,8 +167,9 @@ This is an operational ceremony, not a backend config change.
 | Code | `mcp-server/src/core/badge-receipt-signing.js`; browser/public verifier `app/lib/ui/receipt-signature-verification.js`. |
 | Status | **Verified from code.** |
 
-New receipts MUST include `signature.alg = "ES256"`. Verifiers accept a
-missing `alg` as ES256 and reject unknown algorithms.
+Signed receipts MUST include `signature.alg = "ES256"`. Verifiers reject a
+missing `alg` and reject unknown algorithms. Receipt verification has
+required ES256 since signing was introduced.
 
 PQ / hybrid migration would require:
 

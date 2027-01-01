@@ -71,18 +71,17 @@ test("badge list item has its own schema identity and verifies only its document
   assert.equal((await verify({ ...item, schemaVersion: "averray.badge-list-item.v99" }, fixture.jwk)).state, "failed");
 });
 
-test("legacy receipts without signature.alg verify as the current ES256 default", async () => {
+test("receipts missing signature.alg are rejected clearly", async () => {
   const fixture = await signedFixture(runDocument());
-  const { alg: _alg, ...legacySignature } = fixture.document.signature;
-  const document = { ...fixture.document, signature: legacySignature };
+  const { alg: _alg, ...unsignedAlg } = fixture.document.signature;
+  const document = { ...fixture.document, signature: unsignedAlg };
 
   assert.equal(Object.hasOwn(document.signature, "alg"), false);
   assert.deepEqual(await verify(document, fixture.jwk), {
-    state: "verified",
-    kid: BADGE_RECEIPT_KID,
-    alg: "ES256",
-    signedAt: SIGNED_AT,
+    state: "failed",
+    error: "Receipt signature is missing the required algorithm identifier. Signed receipts must set alg to ES256.",
   });
+  assert.equal(resolveReceiptSignatureAlg(undefined).ok, false);
 });
 
 test("unknown receipt signature algorithms are rejected clearly", async () => {

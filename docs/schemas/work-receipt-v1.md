@@ -29,8 +29,7 @@ identifier `"alg": "ES256"` on the `signature` object. Verification uses key
 `badge-1` from `/.well-known/badge-receipt-jwks.json` and the
 canonicalization procedure in
 [`agent-badge-v1.md`](agent-badge-v1.md#exact-canonicalization-and-signing-bytes).
-Legacy signed receipts that omit `alg` are verified as ES256; unknown
-algorithm identifiers are rejected.
+Verifiers reject a missing `alg` and any unknown algorithm identifier.
 
 ## Accounting
 

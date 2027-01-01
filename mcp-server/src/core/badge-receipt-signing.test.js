@@ -199,30 +199,28 @@ test("new receipts emit an explicit ES256 algorithm identifier", async () => {
   assert.deepEqual(resolveBadgeReceiptSignatureAlg(signature.alg), {
     ok: true,
     alg: "ES256",
-    defaulted: false,
   });
 });
 
-test("legacy receipts without signature.alg verify as the current ES256 default", async () => {
+test("receipts missing signature.alg are rejected clearly", async () => {
   const { config, kmsClient } = makeFixture();
   const signer = new KmsBadgeReceiptSigner(config, {
     kmsClient,
     now: () => new Date("2026-07-11T18:00:00.000Z"),
   });
   await signer.initialize();
-  const unsigned = { name: "Averray badge", averray: { sessionId: "session-legacy" } };
+  const unsigned = { name: "Averray badge", averray: { sessionId: "session-missing-alg" } };
   const signature = await signer.signDocument(unsigned);
-  const { alg: _alg, ...legacySignature } = signature;
-  const document = { ...unsigned, signature: legacySignature };
+  const { alg: _alg, ...unsignedAlg } = signature;
+  const document = { ...unsigned, signature: unsignedAlg };
   const jwk = signer.getJwks().keys[0];
+  const inspected = inspectBadgeReceiptSignature(document, jwk);
 
   assert.equal(Object.hasOwn(document.signature, "alg"), false);
-  assert.equal(verifyBadgeReceiptSignature(document, jwk), true);
-  assert.deepEqual(inspectBadgeReceiptSignature(document, jwk), {
-    ok: true,
-    alg: "ES256",
-    defaulted: true,
-  });
+  assert.equal(verifyBadgeReceiptSignature(document, jwk), false);
+  assert.equal(inspected.ok, false);
+  assert.match(inspected.error, /missing the required algorithm identifier/u);
+  assert.equal(resolveBadgeReceiptSignatureAlg(undefined).ok, false);
 });
 
 test("unknown receipt signature algorithms are rejected clearly", async () => {

@@ -4,7 +4,6 @@ export const BADGE_RECEIPT_JWKS_PATH = "/.well-known/badge-receipt-jwks.json";
 export const BADGE_RECEIPT_KID = "badge-1";
 export const BADGE_RECEIPT_TYP = "averray-badge-receipt+jws";
 export const BADGE_RECEIPT_ALG = "ES256";
-export const BADGE_RECEIPT_DEFAULT_ALG = BADGE_RECEIPT_ALG;
 
 /** @typedef {{state: "verified", kid: string, alg: string, signedAt: string} | {state: "unsigned"} | {state: "failed" | "unavailable", error: string}} ReceiptVerificationResult */
 
@@ -174,15 +173,18 @@ export function resolveReceiptJwksUrl(
 }
 
 /**
- * Missing `alg` is the current default (`ES256`) for legacy signed
- * receipts. Unknown algorithms fail closed.
+ * Signed receipts MUST include `alg`. A missing identifier is rejected.
+ * Unknown algorithms fail closed.
  *
  * @param {unknown} value
- * @returns {{ok: true, alg: string, defaulted: boolean} | {ok: false, error: string}}
+ * @returns {{ok: true, alg: string} | {ok: false, error: string}}
  */
 export function resolveReceiptSignatureAlg(value) {
   if (value === undefined || value === null) {
-    return { ok: true, alg: BADGE_RECEIPT_DEFAULT_ALG, defaulted: true };
+    return {
+      ok: false,
+      error: `Receipt signature is missing the required algorithm identifier. Signed receipts must set alg to ${BADGE_RECEIPT_ALG}.`,
+    };
   }
   if (typeof value !== "string" || !value.trim()) {
     return { ok: false, error: "Receipt signature algorithm identifier is malformed." };
@@ -194,16 +196,15 @@ export function resolveReceiptSignatureAlg(value) {
       error: `Unsupported receipt signature algorithm ${JSON.stringify(alg)}. Averray currently verifies ${BADGE_RECEIPT_ALG}; unknown algorithms are rejected.`,
     };
   }
-  return { ok: true, alg, defaulted: false };
+  return { ok: true, alg };
 }
 
 function hasExactProtectedHeader(value, signedAt, alg) {
   if (!isPlainObject(value)) return false;
   const keys = Object.keys(value).sort();
-  const hasAlg = Object.hasOwn(value, "alg");
-  const expectedKeys = hasAlg ? "alg,kid,signedAt,typ" : "kid,signedAt,typ";
-  return keys.join(",") === expectedKeys
-    && (!hasAlg || value.alg === alg)
+  return keys.length === 4
+    && keys.join(",") === "alg,kid,signedAt,typ"
+    && value.alg === alg
     && value.kid === BADGE_RECEIPT_KID
     && value.typ === BADGE_RECEIPT_TYP
     && value.signedAt === signedAt;

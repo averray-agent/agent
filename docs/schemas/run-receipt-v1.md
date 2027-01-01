@@ -50,8 +50,7 @@ apply the exact procedure in
 [`agent-badge-v1.md`](agent-badge-v1.md#exact-canonicalization-and-signing-bytes).
 The protected header type remains `averray-badge-receipt+jws` for compatibility
 with the already-published `badge-1` receipt verifier; key usage remains
-separate from the chain verifier key. Legacy signed run receipts that omit
-`signature.alg` are treated as ES256. Unknown algorithm identifiers are
-rejected.
+separate from the chain verifier key. Verifiers reject a missing
+`signature.alg` and any unknown algorithm identifier.
 
 The normative JSON shape is [`run-receipt-v1.json`](run-receipt-v1.json).
