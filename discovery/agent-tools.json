@@ -801,6 +801,11 @@
     },
     {
       "method": "GET",
+      "path": "/people/personhood/:wallet",
+      "description": "Pinned personhood read for one wallet: tier none, lite, or full, display name, and the finalized block. Not a claim or payout gate. An optional reserved newcomer share defaults off."
+    },
+    {
+      "method": "GET",
       "path": "/shares/:token",
       "description": "Public signed read-only snapshot resolver for share URLs."
     },
