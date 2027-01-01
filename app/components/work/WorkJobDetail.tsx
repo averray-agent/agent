@@ -17,8 +17,11 @@ import { markAppMilestone } from "@/lib/ui/app-performance.js";
 import { WalletSignInFlow } from "@/components/auth/WalletSignInFlow";
 import {
   buildClaimTerms,
+  claimQueue,
   claimRetry,
+  claimRetryRefreshDelayMs,
   filterHumanWorkListings,
+  formatClaimRetryAt,
   isHumanWorkListing,
   jobDefinitionFailureKind,
   jobDefinitionRawUrl,
@@ -42,17 +45,18 @@ function JobTerms({ jobId }: { jobId: string }) {
   const walletProvider = useWalletProvider();
   const jobsQuery = useHumanWorkJobs();
   const definitionQuery = useJobDefinition(jobId);
-  const [claimError, setClaimError] = useState<{ message: string; retry: ReturnType<typeof claimRetry> } | null>(null);
+  const [claimError, setClaimError] = useState<{ message: string; retry: ReturnType<typeof claimRetry>; queue: ReturnType<typeof claimQueue> } | null>(null);
   const preflightQuery = useJobPreflight(auth.authenticated ? jobId : null, (data) => {
-    if (asRecord(data)?.eligible === true || claimRetry({ preflight: data })) setClaimError(null);
+    if (asRecord(data)?.eligible === true || claimRetry({ preflight: data }) || claimQueue({ preflight: data })) setClaimError(null);
   });
   const eligibilityQuery = useJobEligibility(auth.authenticated ? jobId : null);
   const netRewardQuery = useJobNetReward(auth.authenticated ? jobId : null);
   const [claiming, setClaiming] = useState(false);
   const [nowMs, setNowMs] = useState<number | null>(null);
   const [definitionCopied, setDefinitionCopied] = useState(false);
-  const lastRetry = useRef(-Infinity);
+  const lastRefreshedRetryAt = useRef<number | null>(null);
   const firstLiveTermsMarked = useRef(false);
+  const [retryRefreshCount, setRetryRefreshCount] = useState(0);
 
   const listing = useMemo(
     () => (filterHumanWorkListings(jobsQuery.data) as HumanJobListing[]).find((job) => job.id === jobId),
@@ -71,16 +75,37 @@ function JobTerms({ jobId }: { jobId: string }) {
     definition,
     preflight: preflightQuery.data,
     eligibility: eligibilityQuery.data,
-    netReward: netRewardQuery.data
+    netReward: netRewardQuery.data,
+    nowMs: nowMs ?? Date.now()
   });
-  const retryAt = claimError?.retry?.at ?? terms.retry?.at;
+  const retryAt = claimError?.retry?.at ?? terms.retry?.at ?? claimError?.queue?.holdExpiresAt ?? terms.queue?.holdExpiresAt ?? null;
+  const retryClock = nowMs ?? Date.now();
+  const claimRetryMessage = !claimError?.retry
+    ? null
+    : claimError.retry.at == null
+      ? claimError.retry.message
+      : formatClaimRetryAt(claimError.retry.at, retryClock);
   useEffect(() => {
-    if (nowMs === null || retryAt == null || nowMs < retryAt || !auth.authenticated) return;
-    const last = lastRetry.current;
-    if (retryAt <= last && nowMs - last < 60_000) return;
-    lastRetry.current = nowMs;
-    void Promise.allSettled([preflightQuery.mutate(), eligibilityQuery.mutate(), netRewardQuery.mutate()]);
-  }, [nowMs, retryAt, auth.authenticated, preflightQuery.mutate, eligibilityQuery.mutate, netRewardQuery.mutate]);
+    if (!auth.authenticated || retryAt == null) {
+      lastRefreshedRetryAt.current = null;
+      return undefined;
+    }
+    const delay = claimRetryRefreshDelayMs(
+      retryAt,
+      Date.now(),
+      lastRefreshedRetryAt.current === retryAt
+    );
+    if (delay == null) return undefined;
+    const timer = window.setTimeout(() => {
+      lastRefreshedRetryAt.current = retryAt;
+      void Promise.allSettled([
+        preflightQuery.mutate(),
+        eligibilityQuery.mutate(),
+        netRewardQuery.mutate()
+      ]).finally(() => setRetryRefreshCount((count) => count + 1));
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [retryAt, retryRefreshCount, auth.authenticated, preflightQuery.mutate, eligibilityQuery.mutate, netRewardQuery.mutate]);
 
   const walletChecksLoading = auth.authenticated
     && (preflightQuery.isLoading || eligibilityQuery.isLoading || netRewardQuery.isLoading);
@@ -127,7 +152,8 @@ function JobTerms({ jobId }: { jobId: string }) {
     } catch (error) {
       setClaimError({
         message: extractApiErrorMessage(error) ?? (error instanceof Error ? error.message : "Claim failed."),
-        retry: claimRetry({ error })
+        retry: claimRetry({ error }),
+        queue: claimQueue({ error })
       });
     } finally {
       setClaiming(false);
@@ -250,7 +276,7 @@ function JobTerms({ jobId }: { jobId: string }) {
           <p>Opens to everyone at <time dateTime={priority.openAt}>{priority.openAt}</time>.</p>
         </div>
       ) : null}
-      {claimError ? <p className="rounded-[var(--radius-sm)] bg-[var(--warn-soft)] px-4 py-3 text-sm text-[var(--warn)]" role="alert">{claimError.message} {claimError.retry?.message}</p> : null}
+      {claimError ? <p className="rounded-[var(--radius-sm)] bg-[var(--warn-soft)] px-4 py-3 text-sm text-[var(--warn)]" role="alert">{claimError.message} {claimRetryMessage} {claimError.queue?.message}</p> : null}
       {!auth.authenticated ? (
         <div className="grid gap-3 rounded-[var(--radius-lg)] border border-[var(--line)] bg-[var(--paper-solid)] p-5">
           <p className="text-sm font-semibold">Check this task with your wallet</p>

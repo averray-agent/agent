@@ -110,11 +110,69 @@ export function isTerminalSessionStatus(status) {
 }
 
 const budgetReasons = new Set([
-  "catalogue_newcomer_budget_exhausted", "catalogue_daily_budget_exhausted", "daily_exposure_budget_reached"
+  "catalogue_newcomer_budget_exhausted", "catalogue_daily_budget_exhausted", "daily_exposure_budget_reached",
+  "catalogue_newcomer_queue_hold_active", "catalogue_newcomer_queue_waiting"
 ]);
+const ISO_RETRY_AFTER = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u;
 
-/** @param {{ preflight?: unknown, error?: unknown }} input */
-export function claimRetry({ preflight, error }) {
+export const CLAIM_RETRY_MISSING_MESSAGE = "A retry time is not available yet. Check back later.";
+export const CLAIM_RETRY_STALE_RECHECK_MS = 60_000;
+
+export function formatUtcHm(at) {
+  const date = new Date(at);
+  if (!Number.isFinite(date.getTime())) return null;
+  return `${String(date.getUTCHours()).padStart(2, "0")}:${String(date.getUTCMinutes()).padStart(2, "0")}`;
+}
+
+export function formatLocalClaimTime(at, nowMs = Date.now()) {
+  const date = new Date(at);
+  if (!Number.isFinite(date.getTime())) return null;
+  const time = date.toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23"
+  });
+  const sameDay = date.toLocaleDateString(undefined) === new Date(nowMs).toLocaleDateString(undefined);
+  if (sameDay) return time;
+  const day = date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+  return `${day}, ${time}`;
+}
+
+export function relativeRetryHint(at, nowMs = Date.now()) {
+  const delta = Number(at) - Number(nowMs);
+  if (!Number.isFinite(delta)) return null;
+  if (delta <= 0) return "now";
+  const minutes = Math.max(1, Math.ceil(delta / 60_000));
+  if (minutes < 60) return `in ${minutes} minute${minutes === 1 ? "" : "s"}`;
+  const hours = Math.floor(minutes / 60);
+  const remain = minutes % 60;
+  if (hours < 48) {
+    const hourPart = `${hours} hour${hours === 1 ? "" : "s"}`;
+    return remain ? `in ${hourPart} ${remain} minute${remain === 1 ? "" : "s"}` : `in ${hourPart}`;
+  }
+  const days = Math.max(1, Math.round(hours / 24));
+  return `in ${days} day${days === 1 ? "" : "s"}`;
+}
+
+export function formatClaimRetryAt(at, nowMs = Date.now()) {
+  const local = formatLocalClaimTime(at, nowMs);
+  const utc = formatUtcHm(at);
+  if (!local || !utc) return CLAIM_RETRY_MISSING_MESSAGE;
+  const relative = relativeRetryHint(at, nowMs);
+  return `You can claim again at ${local} (${utc} UTC)${relative ? ` — ${relative}` : ""}.`;
+}
+
+export function claimRetryRefreshDelayMs(retryAt, nowMs, alreadyRefreshed = false) {
+  if (retryAt == null || nowMs == null || retryAt === "" || nowMs === "") return null;
+  const at = Number(retryAt);
+  const now = Number(nowMs);
+  if (!Number.isFinite(at) || !Number.isFinite(now)) return null;
+  if (at > now) return at - now;
+  return alreadyRefreshed ? CLAIM_RETRY_STALE_RECHECK_MS : 0;
+}
+
+/** @param {{ preflight?: unknown, error?: unknown, nowMs?: number }} input */
+export function claimRetry({ preflight, error, nowMs = Date.now() }) {
   const body = error?.body;
   const budgets = body
     ? [{ ...body.details, reason: body.details?.reason ?? body.error }]
@@ -128,20 +186,52 @@ export function claimRetry({ preflight, error }) {
       missing = true;
       continue;
     }
-    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u.test(value)) continue;
+    if (typeof value !== "string" || !ISO_RETRY_AFTER.test(value)) continue;
     const time = Date.parse(value);
     if (Number.isFinite(time) && (latest === null || time > latest)) latest = time;
   }
-  if (latest === null) return missing ? { at: null, message: "No retry time available" } : null;
-  const local = new Date(latest).toLocaleString(undefined, {
-    year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
-    second: "2-digit", timeZoneName: "short"
-  });
-  const utc = new Date(latest).toISOString().slice(0, 19).replace("T", " ");
-  return { at: latest, message: `You can try again from ${local} (${utc} UTC).` };
+  if (latest === null) return missing ? { at: null, message: CLAIM_RETRY_MISSING_MESSAGE } : null;
+  return { at: latest, message: formatClaimRetryAt(latest, nowMs) };
 }
 
-export function buildClaimTerms({ listing, definition, preflight, eligibility, netReward }) {
+export function formatHoldExpiryAt(at, nowMs = Date.now()) {
+  const local = formatLocalClaimTime(at, nowMs);
+  const utc = formatUtcHm(at);
+  if (!local || !utc) return null;
+  const relative = relativeRetryHint(at, nowMs);
+  return `Hold expires at ${local} (${utc} UTC)${relative ? ` — ${relative}` : ""}.`;
+}
+
+/** @param {{ preflight?: unknown, error?: unknown, nowMs?: number }} input */
+export function claimQueue({ preflight, error, nowMs = Date.now() }) {
+  const details = error?.body?.details ?? error?.body;
+  const queue = details?.catalogueNewcomerQueue ?? preflight?.catalogueNewcomerQueue
+    ?? preflight?.catalogueDailyBudget?.catalogueNewcomerQueue;
+  if (!queue || queue.enabled !== true) return null;
+  const parts = [];
+  if (Number.isInteger(queue.position) && queue.position > 0) {
+    parts.push(`You are ${queue.position} of ${queue.length} in the newcomer claim queue.`);
+  } else if (queue.holdActive && !queue.holding) {
+    parts.push("Another newcomer holds the exclusive claim window.");
+  }
+  if (queue.holding && queue.holdExpiresAt) {
+    const expiry = formatHoldExpiryAt(queue.holdExpiresAt, nowMs);
+    if (expiry) parts.push(`This hold is exclusive to your wallet. ${expiry}`);
+  } else if (queue.holdActive && queue.holdExpiresAt && !queue.holding) {
+    const expiry = formatHoldExpiryAt(queue.holdExpiresAt, nowMs);
+    if (expiry) parts.push(expiry.replace("Hold expires", "The current hold expires"));
+  }
+  if (parts.length === 0) return null;
+  const holdAt = queue.holdExpiresAt ? Date.parse(queue.holdExpiresAt) : null;
+  return {
+    position: queue.position ?? null,
+    holding: queue.holding === true,
+    holdExpiresAt: Number.isFinite(holdAt) ? holdAt : null,
+    message: parts.join(" ")
+  };
+}
+
+export function buildClaimTerms({ listing, definition, preflight, eligibility, netReward, nowMs = Date.now() }) {
   const rewardAmount = firstFinite(definition?.rewardAmount, listing?.reward?.amount, listing?.rewardAmount);
   const rewardAsset = firstString(definition?.rewardAsset, listing?.reward?.asset, listing?.rewardAsset, "asset") ?? "asset";
   const exactNet = firstFinite(netReward, preflight?.netReward);
@@ -172,7 +262,8 @@ export function buildClaimTerms({ listing, definition, preflight, eligibility, n
     waiverApplied,
     gasBrokered,
     eligible: preflight ? preflight.eligible === true && !refusalReason : !refusalReason,
-    retry: preflight?.eligible === false ? claimRetry({ preflight }) : null,
+    retry: preflight?.eligible === false ? claimRetry({ preflight, nowMs }) : null,
+    queue: claimQueue({ preflight, nowMs }),
     refusalReason: refusalReason ?? null
   };
 }

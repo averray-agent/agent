@@ -813,6 +813,7 @@ export function explainEligibilityFromPreflight(preflight) {
     dailyAllowance: preflight.dailyAllowance,
     catalogueAccess: preflight.catalogueAccess,
     catalogueDailyBudget: preflight.catalogueDailyBudget,
+    catalogueNewcomerQueue: preflight.catalogueNewcomerQueue,
     listedAt: preflight.listedAt,
     priorityWindow: preflight.priorityWindow,
     priorityQualification: preflight.priorityQualification,

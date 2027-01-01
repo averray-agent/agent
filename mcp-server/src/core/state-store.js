@@ -422,6 +422,7 @@ export class MemoryStateStore {
     this.idleBalanceMovementEvidence = new Map();
     this.idleBalanceDeallocationRequests = new Map();
     this.yieldSubsidyEntries = new Map();
+    this.catalogueNewcomerQueue = { version: 1, entries: [], hold: null };
   }
 
   // ── policy proposals (Package G) ──────────────────────────────────
@@ -1582,6 +1583,15 @@ export class MemoryStateStore {
     return true;
   }
 
+  async getCatalogueNewcomerQueue() {
+    return cloneJsonRecord(this.catalogueNewcomerQueue ?? { version: 1, entries: [], hold: null });
+  }
+
+  async putCatalogueNewcomerQueue(state) {
+    this.catalogueNewcomerQueue = cloneJsonRecord(state ?? { version: 1, entries: [], hold: null });
+    return this.getCatalogueNewcomerQueue();
+  }
+
   async healthCheck() {
     return {
       ok: true,
@@ -2174,6 +2184,28 @@ export class RedisStateStore {
     });
     const sessions = await Promise.all(sessionIds.map((sessionId) => this.getSession(sessionId)));
     return sessions.filter(Boolean);
+  }
+
+  async getCatalogueNewcomerQueue() {
+    await this.connect();
+    const raw = await this.client.get(this.key("catalogue-newcomer-queue", "v1"));
+    if (!raw) return { version: 1, entries: [], hold: null };
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return { version: 1, entries: [], hold: null };
+    }
+  }
+
+  async putCatalogueNewcomerQueue(state) {
+    await this.connect();
+    const record = {
+      version: 1,
+      entries: Array.isArray(state?.entries) ? state.entries : [],
+      hold: state?.hold ?? null
+    };
+    await this.client.set(this.key("catalogue-newcomer-queue", "v1"), JSON.stringify(record));
+    return record;
   }
 
   async acquireClaimLock(lockId, owner, ttlSeconds = 30) {
