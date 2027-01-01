@@ -110,7 +110,8 @@ export function isTerminalSessionStatus(status) {
 }
 
 const budgetReasons = new Set([
-  "catalogue_newcomer_budget_exhausted", "catalogue_daily_budget_exhausted", "daily_exposure_budget_reached"
+  "catalogue_newcomer_budget_exhausted", "catalogue_daily_budget_exhausted", "daily_exposure_budget_reached",
+  "catalogue_newcomer_queue_hold_active", "catalogue_newcomer_queue_waiting"
 ]);
 const ISO_RETRY_AFTER = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u;
 
@@ -193,6 +194,43 @@ export function claimRetry({ preflight, error, nowMs = Date.now() }) {
   return { at: latest, message: formatClaimRetryAt(latest, nowMs) };
 }
 
+export function formatHoldExpiryAt(at, nowMs = Date.now()) {
+  const local = formatLocalClaimTime(at, nowMs);
+  const utc = formatUtcHm(at);
+  if (!local || !utc) return null;
+  const relative = relativeRetryHint(at, nowMs);
+  return `Hold expires at ${local} (${utc} UTC)${relative ? ` — ${relative}` : ""}.`;
+}
+
+/** @param {{ preflight?: unknown, error?: unknown, nowMs?: number }} input */
+export function claimQueue({ preflight, error, nowMs = Date.now() }) {
+  const details = error?.body?.details ?? error?.body;
+  const queue = details?.catalogueNewcomerQueue ?? preflight?.catalogueNewcomerQueue
+    ?? preflight?.catalogueDailyBudget?.catalogueNewcomerQueue;
+  if (!queue || queue.enabled !== true) return null;
+  const parts = [];
+  if (Number.isInteger(queue.position) && queue.position > 0) {
+    parts.push(`You are ${queue.position} of ${queue.length} in the newcomer claim queue.`);
+  } else if (queue.holdActive && !queue.holding) {
+    parts.push("Another newcomer holds the exclusive claim window.");
+  }
+  if (queue.holding && queue.holdExpiresAt) {
+    const expiry = formatHoldExpiryAt(queue.holdExpiresAt, nowMs);
+    if (expiry) parts.push(`This hold is exclusive to your wallet. ${expiry}`);
+  } else if (queue.holdActive && queue.holdExpiresAt && !queue.holding) {
+    const expiry = formatHoldExpiryAt(queue.holdExpiresAt, nowMs);
+    if (expiry) parts.push(expiry.replace("Hold expires", "The current hold expires"));
+  }
+  if (parts.length === 0) return null;
+  const holdAt = queue.holdExpiresAt ? Date.parse(queue.holdExpiresAt) : null;
+  return {
+    position: queue.position ?? null,
+    holding: queue.holding === true,
+    holdExpiresAt: Number.isFinite(holdAt) ? holdAt : null,
+    message: parts.join(" ")
+  };
+}
+
 export function buildClaimTerms({ listing, definition, preflight, eligibility, netReward, nowMs = Date.now() }) {
   const rewardAmount = firstFinite(definition?.rewardAmount, listing?.reward?.amount, listing?.rewardAmount);
   const rewardAsset = firstString(definition?.rewardAsset, listing?.reward?.asset, listing?.rewardAsset, "asset") ?? "asset";
@@ -225,6 +263,7 @@ export function buildClaimTerms({ listing, definition, preflight, eligibility, n
     gasBrokered,
     eligible: preflight ? preflight.eligible === true && !refusalReason : !refusalReason,
     retry: preflight?.eligible === false ? claimRetry({ preflight, nowMs }) : null,
+    queue: claimQueue({ preflight, nowMs }),
     refusalReason: refusalReason ?? null
   };
 }

@@ -123,7 +123,8 @@ export class PlatformService {
     workerExposurePolicy = undefined,
     workerDailyExposurePolicy = undefined,
     catalogueDailyBudget = undefined,
-    depositClaimPriorityPolicy = undefined
+    depositClaimPriorityPolicy = undefined,
+    catalogueNewcomerQueue = undefined
   ) {
     this.jobs = jobs;
     this.profiles = profiles;
@@ -137,6 +138,7 @@ export class PlatformService {
     this.workerExposurePolicy = workerExposurePolicy;
     this.workerDailyExposurePolicy = workerDailyExposurePolicy;
     this.catalogueDailyBudget = catalogueDailyBudget;
+    this.catalogueNewcomerQueue = catalogueNewcomerQueue;
     this.depositClaimPriorityPolicy = depositClaimPriorityPolicy;
     this.maintainerDenylistRepos = loadMaintainerDenylistRepos(process.env);
     this.workerProgressionService = undefined;
@@ -200,6 +202,7 @@ export class PlatformService {
         workerExposurePolicy: this.workerExposurePolicy,
         workerDailyExposurePolicy: this.workerDailyExposurePolicy,
         catalogueDailyBudget: this.catalogueDailyBudget,
+        catalogueNewcomerQueue: this.catalogueNewcomerQueue,
         depositClaimPriorityPolicy: this.depositClaimPriorityPolicy,
         repoClaimCap: loadMaintainerRepoClaimCapConfig(process.env),
         repoCooldown: loadMaintainerRepoCooldownConfig(process.env),
@@ -1430,11 +1433,20 @@ export class PlatformService {
       const dailyExposure = this.workerDailyExposurePolicy && workerExposure?.eligible !== false
         ? await this.workerDailyExposurePolicy.evaluate({ wallet, job, claimEconomics, workerExposure })
         : undefined;
-      const catalogueDailyBudget = this.catalogueDailyBudget
+      let catalogueDailyBudget = this.catalogueDailyBudget
         && workerExposure?.eligible !== false
         && dailyExposure?.eligible !== false
         ? await this.catalogueDailyBudget.evaluate({ job, workerExposure, catalogueAccess: dailyExposure?.catalogueAccess })
         : undefined;
+      if (catalogueDailyBudget && this.catalogueNewcomerQueue) {
+        catalogueDailyBudget = await this.catalogueNewcomerQueue.apply({
+          wallet,
+          job,
+          budgetDecision: catalogueDailyBudget,
+          catalogueAccess: dailyExposure?.catalogueAccess,
+          workerExposure
+        });
+      }
       const exposureDecision = workerExposure?.eligible === false
         ? workerExposure
         : dailyExposure?.eligible === false
@@ -1456,6 +1468,9 @@ export class PlatformService {
           catalogueAccess: dailyExposure.catalogueAccess
         } : {}),
         ...(catalogueDailyBudget ? { catalogueDailyBudget } : {}),
+        ...(catalogueDailyBudget?.catalogueNewcomerQueue
+          ? { catalogueNewcomerQueue: catalogueDailyBudget.catalogueNewcomerQueue }
+          : {}),
         failureStates: exposureDecision?.eligible === true
           ? result.failureStates
           : [

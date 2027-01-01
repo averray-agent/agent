@@ -6,6 +6,7 @@ import {
   CLAIM_RETRY_MISSING_MESSAGE,
   CLAIM_RETRY_STALE_RECHECK_MS,
   buildClaimTerms,
+  claimQueue,
   claimRetry,
   claimRetryRefreshDelayMs,
   filterHumanWorkListings,
@@ -275,4 +276,44 @@ test("buildClaimTerms carries the preflight retry onto the claim panel", () => {
   assert.equal(terms.retry.at, Date.parse(retryDue));
   assert.match(terms.retry.message, /You can claim again at /u);
   assert.match(terms.retry.message, /17:30 UTC/u);
+});
+
+test("claim panel shows queue position and hold expiry in local time and UTC", () => {
+  const holdExpiresAt = "2027-01-02T17:30:00.000Z";
+  const waiting = claimQueue({
+    preflight: {
+      catalogueNewcomerQueue: {
+        enabled: true,
+        position: 2,
+        length: 4,
+        holding: false,
+        holdActive: true,
+        holdExpiresAt
+      }
+    },
+    nowMs: retryNow
+  });
+  assert.match(waiting.message, /You are 2 of 4 in the newcomer claim queue/u);
+  assert.match(waiting.message, /17:30 UTC/u);
+
+  const holding = buildClaimTerms({
+    listing: { id: "job-1" },
+    definition: { id: "job-1" },
+    preflight: {
+      eligible: true,
+      catalogueNewcomerQueue: {
+        enabled: true,
+        position: 1,
+        length: 2,
+        holding: true,
+        holdActive: true,
+        holdExpiresAt
+      }
+    },
+    nowMs: retryNow
+  });
+  assert.equal(holding.eligible, true);
+  assert.match(holding.queue.message, /You are 1 of 2 in the newcomer claim queue/u);
+  assert.match(holding.queue.message, /Hold expires at /u);
+  assert.match(holding.queue.message, /17:30 UTC/u);
 });

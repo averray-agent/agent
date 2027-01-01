@@ -18,6 +18,7 @@ import { loadDepositVestingConfig } from "../core/deposit-vesting.js";
 import { createWorkerDailyExposurePolicy } from "../core/worker-daily-exposure.js";
 import { WorkerProgressionService } from "../core/worker-progression.js";
 import { createCatalogueDailyBudget } from "../core/catalogue-daily-budget.js";
+import { createCatalogueNewcomerQueue } from "../core/catalogue-newcomer-queue.js";
 import {
   assertCatalogueDefinitionsHaveLanes,
   createCatalogueLaneDiscipline,
@@ -279,6 +280,7 @@ export function createPlatformService() {
     catalogueDailyBudget,
     depositClaimPriorityPolicy
   );
+  attachCatalogueNewcomerQueue(platformService, { stateStore, catalogueDailyBudget });
   const workerProgressionService = new WorkerProgressionService({
     stateStore,
     getReputation: platformService.getReputation.bind(platformService),
@@ -759,6 +761,12 @@ export async function createPlatformRuntime() {
       depositClaimPriorityPolicy
     )
   );
+  attachCatalogueNewcomerQueue(platformService, {
+    stateStore,
+    catalogueDailyBudget,
+    logger,
+    env: process.env
+  });
   const workerProgressionService = initStep(
     "init-worker-progression-service",
     logger,
@@ -1634,4 +1642,35 @@ function normaliseStrategyExecutionMode(rawExecutionMode, kind, idx) {
     return normalized;
   }
   throw new Error(`strategies[${idx}].executionMode must be "sync" or "async_xcm"`);
+}
+
+function attachCatalogueNewcomerQueue(platformService, {
+  stateStore,
+  catalogueDailyBudget,
+  logger = console,
+  env = process.env
+} = {}) {
+  const queue = createCatalogueNewcomerQueue({
+    stateStore,
+    catalogueDailyBudget,
+    env,
+    logger,
+    getJob: (jobId) => {
+      try {
+        return platformService.getJobDefinition(jobId);
+      } catch {
+        return undefined;
+      }
+    },
+    isJobOpen: (jobId) => {
+      try {
+        return platformService.jobCatalogService.isClaimableJob(platformService.getJobDefinition(jobId));
+      } catch {
+        return false;
+      }
+    }
+  });
+  platformService.catalogueNewcomerQueue = queue;
+  platformService.jobExecutionService.catalogueNewcomerQueue = queue;
+  return queue;
 }
