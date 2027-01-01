@@ -14,6 +14,7 @@ interface ClaimTerms {
   gasBrokered: boolean;
   eligible: boolean;
   refusalReason: string | null;
+  retry?: { message: string } | null;
 }
 
 export function ClaimHonestyPanel({ terms, walletChecked }: { terms: ClaimTerms; walletChecked: boolean }) {
@@ -51,7 +52,7 @@ export function ClaimHonestyPanel({ terms, walletChecked }: { terms: ClaimTerms;
         </div>
         {terms.refusalReason ? (
           <p className="mt-5 rounded-[var(--radius-sm)] bg-[var(--warn-soft)] px-4 py-3 text-sm font-medium text-[var(--warn)]" role="alert">
-            This claim would be refused: {terms.refusalReason.replace(/_/gu, " ")}.
+            This claim would be refused: {terms.refusalReason.replace(/_/gu, " ")}. {terms.retry?.message}
           </p>
         ) : null}
         {!walletChecked ? (

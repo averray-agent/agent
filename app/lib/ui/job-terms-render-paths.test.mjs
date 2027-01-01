@@ -4,7 +4,9 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import vm from "node:vm";
 import ts from "typescript";
-import React from "react";
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
+import { JSDOM } from "jsdom";
 import { renderToStaticMarkup } from "react-dom/server";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -15,12 +17,12 @@ import { flattenMarkdownLead } from "./markdown-lead.js";
 const root = new URL("../../", import.meta.url);
 const require = createRequire(new URL("../../package.json", import.meta.url));
 const read = (path) => readFileSync(new URL(path, root), "utf8");
-function load(path, modules = {}) {
+function load(path, modules = {}, globals = {}) {
   const exports = {};
   const code = ts.transpileModule(read(path), { compilerOptions: {
     module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022
   } }).outputText;
-  vm.runInNewContext(code, { exports, require: (name) => modules[name] ?? require(name), console });
+  vm.runInNewContext(code, { ...globals, exports, require: (name) => modules[name] ?? require(name), console });
   return exports;
 }
 const { IssueMarkdown } = load("components/runs/IssueMarkdown.tsx", {
@@ -33,7 +35,7 @@ const job = { id: "pr-techgendm-openfield-2", title: "Fixture: preserve terms", 
   agentInstructions: ["**Read** the issue"], acceptanceCriteria: ["- [x] Tests pass"], claimable: true };
 const box = ({ children }) => React.createElement("div", null, children);
 
-function detail(authenticated) {
+function detail(authenticated, overrides = {}, globals = {}) {
   const hooks = { useHumanWorkJobs: () => ({ data: { jobs: [job] } }), useJobDefinition: () => ({ data: job }),
     ...Object.fromEntries(["useJobPreflight", "useJobEligibility", "useJobNetReward", "useBoundedApi"].map((key) => [key, () => ({ data: {} })])) };
   return load("components/work/WorkJobDetail.tsx", {
@@ -47,8 +49,9 @@ function detail(authenticated) {
     "@/lib/work/claim-readiness.js": readiness, "@/lib/ui/app-performance.js": {},
     "@/components/auth/WalletSignInFlow": { WalletSignInFlow: () => null },
     "@/lib/work/human-work.js": work, "./ClaimHonestyPanel": { ClaimHonestyPanel: () => null },
-    "./SchemaPreview": { SchemaPreview: () => null }, "./types": load("components/work/types.ts")
-  }).WorkJobDetail;
+    "./SchemaPreview": { SchemaPreview: () => null }, "./types": load("components/work/types.ts"),
+    ...overrides
+  }, globals).WorkJobDetail;
 }
 
 test("job lead is rendered then flattened in static HTML, signed-out and signed-in detail paths", () => {
@@ -118,4 +121,128 @@ test("built static export and pretty-job route use the shared detail shell witho
   const caddy = readFileSync(new URL("../../../deploy/Caddyfile.averray", import.meta.url), "utf8");
   assert.match(caddy, /work\/job/u);
   assert.match(read("app/(worker)/work/job/page.tsx"), /<WorkJobDetail jobId=\{jobId\}/u);
+});
+
+const due = "2027-01-02T06:00:00.000Z";
+const reason = "catalogue_newcomer_budget_exhausted";
+const pool = { eligible: false, reason, retryAfter: due };
+const daily = { ...pool, reason: "daily_exposure_budget_reached", retryAfter: "2027-01-02T07:00:00Z" };
+const panel = load("components/work/ClaimHonestyPanel.tsx", {
+  "@/components/ui/badge": { Badge: box }, "@/components/ui/card": { Card: box, CardContent: box },
+  "@/lib/format": { formatAmount: String }
+});
+
+test("budget refusals render local time with zone then UTC, selecting the later release", () => {
+  for (const [fields, expected] of [
+    [{ catalogueDailyBudget: pool }, due], [{ dailyExposure: daily }, daily.retryAfter],
+    [{ catalogueDailyBudget: pool, dailyExposure: daily }, daily.retryAfter],
+    [{ catalogueDailyBudget: pool, dailyExposure: { ...daily, retryAfter: "2027-01-01T23:00:00Z" } }, due]
+  ]) {
+    const html = renderToStaticMarkup(React.createElement(detail(true, {
+      "./ClaimHonestyPanel": panel, "@/lib/api/hooks": {
+        useHumanWorkJobs: () => ({ data: { jobs: [job] } }), useJobDefinition: () => ({ data: job }),
+        useJobPreflight: () => ({ data: { eligible: false, reason, ...fields } }),
+        useJobEligibility: () => ({}), useJobNetReward: () => ({}), useBoundedApi: () => ({})
+      }
+    }), { jobId: job.id }));
+    const local = new Date(expected).toLocaleString(undefined, { year: "numeric", month: "short", day: "numeric",
+      hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short" });
+    assert.ok(html.includes(`You can try again from ${local} (${expected.slice(0, 19).replace("T", " ")} UTC)`));
+  }
+});
+
+test("only missing budget estimates get a fallback and prose never schedules a retry", () => {
+  const retry = (retryAfter, error = reason) => work.claimRetry({ error: { body: { error, details: { retryAfter } } } });
+  for (const value of [null, undefined]) {
+    assert.equal(retry(value).message, "No retry time available");
+    assert.equal(retry(value).at, null);
+    assert.equal(retry(value, "other"), null);
+  }
+  for (const value of ["when confirmed", "2027-01-02", "2027-01-02T06:00:00", "2027-13-01T00:00:00Z"]) {
+    assert.equal(retry(value), null);
+  }
+});
+
+const unclassifiedErrors = [
+  { status: 502, body: "<html>Bad Gateway</html>" },
+  { status: 409, body: { message: "x" } }
+];
+
+test("errors without a known budget reason have no retry state", () => {
+  for (const error of unclassifiedErrors) assert.equal(work.claimRetry({ error }), null);
+});
+
+test("409 holds Claim through refresh, stale cooldown, later release and identity changes", async (t) => {
+  const dom = new JSDOM("<main></main>");
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  t.after(() => {
+    act(() => root.unmount());
+    dom.window.close();
+    for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
+  });
+  let now = Date.parse(due) - 15000, tick, success, claims = 0, identity = 1;
+  let failure = { status: 409, body: { error: reason, details: pool } };
+  const reads = [0, 0, 0];
+  const query = (i) => ({ data: { eligible: true }, mutate: () => { reads[i]++; } });
+  const preflight = query(0);
+  const Detail = detail(true, {
+    "@/components/ui/button": { Button: ({ children, onClick, disabled }) => React.createElement("button", { onClick, disabled }, children) },
+    "@/lib/auth/use-auth": { useAuth: () => ({ authenticated: true, wallet: identity }) },
+    "@/lib/api/hooks": {
+      useHumanWorkJobs: () => ({ data: { jobs: [job] } }), useJobDefinition: () => ({ data: job }),
+      useJobPreflight: (_, cb) => { success = cb; return preflight; },
+      useJobEligibility: () => query(1), useJobNetReward: () => query(2), useBoundedApi: () => ({ data: {} })
+    },
+    "@/lib/api/client": { extractApiErrorMessage: () => "Refused" },
+    "@/lib/api/claim-job": { runClaimJob: async () => { claims++; throw failure; } },
+    "@/lib/ui/app-performance.js": { markAppMilestone() {} }, "./ClaimHonestyPanel": panel
+  }, { Date: { now: () => now }, window: { setInterval(fn, ms) { assert.equal(ms, 15000); tick = fn; }, clearInterval() {} } });
+  const render = (id = job.id) => act(() => root.render(React.createElement(Detail, { jobId: id })));
+  const advance = (seconds) => act(() => { now += seconds * 1000; tick(); });
+  const button = () => [...document.querySelectorAll("button")].find(b => b.textContent.includes("Claim this job"));
+  await render();
+  await act(async () => button().click());
+  assert.match(document.body.textContent, /Refused You can try again from .*06:00:00 UTC/);
+  assert.deepEqual(reads, [0, 0, 0]);
+  await advance(15);
+  assert.deepEqual(reads, [1, 1, 1]);
+  assert.ok(button().disabled);
+  assert.match(document.body.textContent, /06:00:00 UTC/);
+  preflight.data = { eligible: false, reason, catalogueDailyBudget: pool };
+  await act(() => success(preflight.data));
+  await advance(45);
+  assert.deepEqual(reads, [1, 1, 1]);
+  assert.ok(button().disabled);
+  await advance(15);
+  assert.deepEqual(reads, [2, 2, 2]);
+  preflight.data = { eligible: false, reason, dailyExposure: daily };
+  await render();
+  assert.match(document.body.textContent, /07:00:00 UTC/);
+  await advance(3540);
+  assert.deepEqual(reads, [3, 3, 3]);
+  preflight.data = { eligible: true };
+  await render();
+  assert.equal(button().disabled, false);
+  assert.equal(claims, 1);
+  await act(async () => button().click());
+  await act(() => success(preflight.data));
+  assert.doesNotMatch(document.body.textContent, /Refused/);
+  await act(async () => button().click());
+  identity++;
+  await render();
+  assert.doesNotMatch(document.body.textContent, /Refused/);
+  await act(async () => button().click());
+  await render("different");
+  await render();
+  assert.doesNotMatch(document.body.textContent, /Refused/);
+  for (const error of unclassifiedErrors) {
+    failure = error;
+    const before = claims;
+    await act(async () => button().click());
+    assert.equal(claims, before + 1);
+    assert.match(document.body.textContent, /Refused/);
+    assert.doesNotMatch(document.body.textContent, /No retry time available/);
+    assert.equal(button().disabled, false);
+  }
 });

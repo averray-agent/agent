@@ -3029,10 +3029,11 @@ test("http smoke: terms redirects publicly and credential headers never enter HT
 test("http smoke: newcomer exhaustion is a private 409 and admin reports aggregate usage", SMOKE_TEST_OPTIONS, async () => {
   await runWithServerEnv({ WORKER_CATALOGUE_NEWCOMER_DAILY_BUDGET_RAW: "159000" }, async base => {
     const admin = { authorization: `Bearer ${issueToken(ADMIN_WALLET, { roles: ["admin"] })}`, "content-type": "application/json" };
-    for (const [index, wallet] of [STRANGER_WALLET, VERIFIER_WALLET].entries()) {
+    for (const [index, wallet] of [STRANGER_WALLET, VERIFIER_WALLET, VERIFIER_WALLET].entries()) {
       const id = `pool-smoke-${index}`;
+      const reward = index === 2 ? 0.2 : 0.1;
       const created = await fetch(base + "/admin/jobs", { method: "POST", headers: admin, body: JSON.stringify({
-        id, category: "coding", tier: "starter", lane: "benchmark-showcase", rewardAsset: "USDC", rewardAmount: 0.1,
+        id, category: "coding", tier: "starter", lane: "benchmark-showcase", rewardAsset: "USDC", rewardAmount: reward,
         onboardingWaiverEligible: true, verifierMode: "benchmark", verifierTerms: ["complete"], verifierMinimumMatches: 1
       }) });
       assert.ok(created.ok, await created.text());
@@ -3040,8 +3041,17 @@ test("http smoke: newcomer exhaustion is a private 409 and admin reports aggrega
       const response = await fetch(base + `/jobs/claim?jobId=${id}&idempotencyKey=${id}`, { method: "POST", headers });
       const body = await response.json();
       assert.equal(response.status, index === 0 ? 200 : 409, JSON.stringify(body));
-      if (index === 1) {
+      if (index > 0) {
         assert.equal(body.error, "catalogue_newcomer_budget_exhausted");
+        if (index === 1) {
+          const seconds = body.details.retryAfterSeconds;
+          assert.ok(seconds > 86300 && seconds <= 86400);
+          assert.equal(response.headers.get("retry-after"), String(seconds));
+        } else {
+          assert.equal(body.details.retryAfter, null);
+          assert.ok(!Object.hasOwn(body.details, "retryAfterSeconds"));
+          assert.equal(response.headers.get("retry-after"), null);
+        }
         assert.doesNotMatch(JSON.stringify(body), /0x[\da-f]{40}/i);
         assert.equal(body.details.newcomer.remainingRaw, "0");
       }
