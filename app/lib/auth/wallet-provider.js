@@ -200,6 +200,7 @@ export function createWalletProviderController({
   const announced = new Map();
   let discovering = false;
   let revision = 0;
+  let reconnectRevision = null;
   let detach = () => {};
   let activeProvider = null;
   let activeKind = null;
@@ -309,7 +310,8 @@ export function createWalletProviderController({
     }
     on("accountsChanged", (accounts) => {
       const account = firstAccount(provider, accounts);
-      if (account !== state.account) revision++;
+      // Unlocking may publish the requested account before eth_requestAccounts resolves.
+      if (reconnectRevision !== revision && account?.toLowerCase() !== state.account?.toLowerCase()) revision++;
       emit({ account });
     });
     if (kind !== "walletconnect") return;
@@ -348,7 +350,7 @@ export function createWalletProviderController({
       : rdns ? Array.from(announced.values()).find(item => item.rdns === rdns)
       : browserWallets.length === 1 ? announced.values().next().value : null;
     if ((uuid === undefined && missingWallet) || (!selected && (announced.size || uuid))) {
-      throw new WalletUnavailableError("Choose a browser wallet before continuing.");
+      throw new WalletUnavailableError("Choose a browser wallet: sign out, sign in again and pick the wallet to use.");
     }
     const provider = selected?.provider ?? injectedProvider(currentWindow());
     if (!provider) {
@@ -357,7 +359,13 @@ export function createWalletProviderController({
     }
     const attempt = ++revision;
     emit({ status: "connecting", kind: "injected", errorCode: null, errorMessage: null });
-    const accounts = await provider.request({ method: "eth_requestAccounts" });
+    if (provider === activeProvider) reconnectRevision = attempt;
+    let accounts;
+    try {
+      accounts = await provider.request({ method: "eth_requestAccounts" });
+    } finally {
+      if (reconnectRevision === attempt) reconnectRevision = null;
+    }
     if (attempt !== revision) throw new WalletPairingCancelledError();
     const account = firstAccount(provider, accounts);
     if (!account) throw new WalletUnavailableError("The browser wallet returned no account. Unlock it and retry.");

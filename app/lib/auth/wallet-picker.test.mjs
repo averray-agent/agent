@@ -24,7 +24,8 @@ function load(path, imports) {
 }
 
 function extension(id, icon, name = id) {
-  const key = Wallet.createRandom();
+  let key = Wallet.createRandom();
+  while (key.address === key.address.toLowerCase()) key = Wallet.createRandom();
   const provider = Object.assign(new EventEmitter(), {
     calls: [],
     async request({ method, params }) {
@@ -43,21 +44,25 @@ function extension(id, icon, name = id) {
   return { info: { uuid: id, rdns: "test." + id, icon, name }, provider };
 }
 
-function discover(win, extensions) {
+function discover(win, extensions, options) {
   win.addEventListener("eip6963:requestProvider", () => {
     for (const detail of extensions) {
       win.dispatchEvent(new win.CustomEvent("eip6963:announceProvider", { detail }));
     }
   });
-  return wallets.createWalletProviderController({ currentWindow: () => win, storage: () => win.localStorage });
+  return wallets.createWalletProviderController({ currentWindow: () => win, storage: () => win.localStorage, ...options });
 }
 
-async function mount(t, extensions, fallback, selection) {
+async function mount(t, extensions, fallback, selection, options) {
   const dom = new JSDOM("<main></main>", { url: "https://app.test" });
   const win = dom.window;
   win.ethereum = fallback;
   if (selection) win.localStorage.setItem(wallets.WALLET_PROVIDER_STORAGE_KEY, JSON.stringify(selection));
-  const controller = discover(win, extensions);
+  const clock = new Map();
+  const schedule = (callback, ms) => { clock.set(callback, ms); return callback; };
+  const cancelSchedule = callback => clock.delete(callback);
+  let now = Date.now();
+  const controller = discover(win, extensions, { ...options, now: () => now, schedule, cancelSchedule });
   const originalFetch = globalThis.fetch;
   const logs = { messages: [], verified: [], saved: [], signedIn: [] };
   Object.assign(globalThis, { window: win, document: win.document, IS_REACT_ACT_ENVIRONMENT: true });
@@ -83,27 +88,37 @@ async function mount(t, extensions, fallback, selection) {
   const { WalletSignInFlow } = load("../../components/auth/WalletSignInFlow.tsx", {
     "@/lib/auth/siwe": siwe, "@/lib/auth/wallet-provider.js": boundary,
     "@/lib/auth/use-wallet-provider": { useWalletConnection: () => React.useSyncExternalStore(controller.subscribe, controller.getSnapshot) },
-    "@/components/ui/button": { Button: "button" }, "@/components/ui/badge": { Badge: "span" },
-    "./WalletInstallGuidance": {}, "./WalletQrCode": {}
+    "@/components/ui/button": { Button: ({ asChild, ...props }) => asChild ? props.children : React.createElement("button", props) }, "@/components/ui/badge": { Badge: "span" },
+    "./WalletInstallGuidance": {}, "./WalletQrCode": { WalletQrCode: () => null }
   });
   const root = createRoot(document.querySelector("main"));
-  t.after(() => {
-    act(() => root.unmount());
+  t.after(async () => {
+    await act(async () => root.unmount());
     win.close();
     globalThis.fetch = originalFetch;
     for (const name of ["window", "document", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[name];
   });
   controller.inspect();
-  const clock = new Map();
-  win.setTimeout = (callback, ms) => { clock.set(callback, ms); return callback; };
-  win.clearTimeout = callback => clock.delete(callback);
+  win.setTimeout = schedule;
+  win.clearTimeout = cancelSchedule;
   await act(() => root.render(React.createElement(WalletSignInFlow, { onSignedIn: value => logs.signedIn.push(value) })));
   function button(title) {
     const button = [...document.querySelectorAll("button")].find(item => item.textContent.startsWith(title));
     assert.ok(button && !button.disabled, title + " must be enabled");
     return button;
   }
-  return { controller, logs, button, click: title => act(async () => button(title).click()),
+  return { controller, logs, button, clock, unmount: () => act(() => root.unmount()),
+    advance: ms => act(() => {
+      now += ms;
+      for (const [callback, delay] of clock) {
+        if (delay > ms) clock.set(callback, delay - ms);
+        else {
+          clock.delete(callback);
+          callback();
+        }
+      }
+    }),
+    click: title => act(async () => button(title).click()),
     expire: () => act(() => {
       assert.deepEqual([...clock.values()], [90000]);
       clock.keys().next().value();
@@ -272,6 +287,205 @@ test("switching providers invalidates a pending signature before verify", async 
   await click("Sign this message");
   await act(() => controller.connect("injected", b.info.uuid));
   await act(async () => resolve("late"));
+  assert.deepEqual(logs.verified, []);
+  assert.deepEqual(logs.saved, []);
+  assert.deepEqual(logs.signedIn, []);
+});
+
+function phone() {
+  const { provider } = extension("mobile");
+  const paired = Promise.withResolvers();
+  const signed = Promise.withResolvers();
+  const request = provider.request.bind(provider);
+  provider.connect = async () => {
+    provider.emit("display_uri", "wc:fixture@2");
+    await paired.promise;
+    const [address] = await request({ method: "eth_requestAccounts" });
+    provider.accounts = [address];
+    provider.session = { namespaces: { eip155: { accounts: ["eip155:1:" + address] } } };
+  };
+  provider.request = async args => {
+    if (args.method === "eth_accounts") return provider.accounts;
+    if (args.method === "personal_sign") {
+      await signed.promise;
+    }
+    return request(args);
+  };
+  return { provider, paired, signed };
+}
+
+function phoneOptions(...devices) {
+  return {
+    projectId: "fixture", walletConnectEnabled: true,
+    createWalletConnectProvider: async () => devices.shift().provider
+  };
+}
+
+test("phone pairing and signature both outlast the browser timeout", async t => {
+  const device = phone();
+  const { click, button, logs, clock, advance } = await mount(t, [], null, null, phoneOptions(device));
+  await click("Mobile wallet");
+  button("Cancel pairing");
+  assert.deepEqual([...clock.values()], [300000]);
+  await advance(91000);
+  await act(async () => device.paired.resolve());
+  await click("Sign this message");
+  assert.equal(clock.size, 0);
+  await advance(91000);
+  button("Cancel");
+  await act(async () => device.signed.resolve());
+  assert.equal(logs.signedIn.length, 1);
+});
+
+test("cancel pairing returns to the start and a second phone can pair", async t => {
+  const first = phone(), second = phone();
+  const { click, logs, clock } = await mount(t, [], null, null, phoneOptions(first, second));
+  await click("Mobile wallet");
+  await click("Cancel pairing");
+  assert.equal(clock.size, 0);
+  await click("Mobile wallet");
+  await act(async () => first.paired.resolve());
+  assert.deepEqual(logs.messages, []);
+  await act(async () => second.paired.resolve());
+  await click("Sign this message");
+  await act(async () => second.signed.resolve());
+  assert.equal(logs.signedIn.length, 1);
+  assert.equal(logs.signedIn[0].wallet, second.provider.accounts[0]);
+});
+
+test("first reconnect after lock accepts accountsChanged before eth_requestAccounts resolves", async t => {
+  const a = extension("first");
+  const { click, button, logs } = await mount(t, [a], a.provider);
+  await click("Browser wallet");
+  await click("Cancel");
+  await act(async () => a.provider.emit("accountsChanged", []));
+  const request = a.provider.request.bind(a.provider);
+  a.provider.request = async args => {
+    const accounts = await request(args);
+    if (args.method === "eth_requestAccounts") a.provider.emit("accountsChanged", accounts);
+    return accounts;
+  };
+  await click("Browser wallet");
+  button("Sign this message");
+  assert.equal(logs.messages.length, 2);
+  await act(async () => a.provider.emit("accountsChanged", [Wallet.createRandom().address]));
+  await click("Sign this message");
+  assert.match(document.body.textContent, /Wallet changed/);
+  assert.deepEqual(logs.verified, []);
+});
+
+for (const changed of [false, true]) {
+  test("phone account event during signing " + (changed ? "rejects a different account" : "allows casing changes"), async t => {
+    const device = phone();
+    const { click, logs } = await mount(t, [], null, null, phoneOptions(device));
+    await click("Mobile wallet");
+    await act(async () => device.paired.resolve());
+    await click("Sign this message");
+    const [account] = device.provider.accounts;
+    const next = changed ? Wallet.createRandom().address : account.toLowerCase();
+    assert.notEqual(next, account);
+    await act(async () => {
+      device.provider.emit("accountsChanged", [next]);
+      device.signed.resolve();
+    });
+    assert.equal(logs.verified.length, changed ? 0 : 1);
+    assert.equal(logs.saved.length, changed ? 0 : 1);
+    assert.equal(logs.signedIn.length, changed ? 0 : 1);
+  });
+}
+
+test("late account approval cannot replace the newly signed-in extension or receive its transaction", async t => {
+  const a = extension("first"), b = extension("second");
+  const { click, controller, logs } = await mount(t, [a, b], a.provider);
+  const pending = Promise.withResolvers();
+  const request = a.provider.request.bind(a.provider);
+  a.provider.request = async args => {
+    if (args.method === "eth_requestAccounts") await pending.promise;
+    return request(args);
+  };
+  await click("Browser wallet");
+  await click("first");
+  await click("Cancel");
+  await click("Browser wallet");
+  await click("second");
+  await click("Sign this message");
+  assert.equal(logs.signedIn.length, 1);
+  await act(async () => pending.resolve());
+  assert.equal(logs.messages.length, 1);
+  assert.equal(JSON.parse(window.localStorage.getItem(wallets.WALLET_PROVIDER_STORAGE_KEY)).rdns, b.info.rdns);
+  await controller.sendTransaction({});
+  assert.deepEqual(a.provider.calls, ["eth_requestAccounts"]);
+  assert.deepEqual(b.provider.calls, ["eth_requestAccounts", "personal_sign", "eth_sendTransaction"]);
+});
+
+for (const duplicate of [false, true]) {
+  test("send refuses ambiguous " + (duplicate ? "duplicate rdns" : "legacy selection") + " with recovery steps", async t => {
+    const a = extension("first"), b = extension("second");
+    const selection = { version: 1, kind: "injected" };
+    if (duplicate) selection.rdns = b.info.rdns = a.info.rdns;
+    const { controller } = await mount(t, [a, b], a.provider, selection);
+    await act(async () => assert.rejects(controller.sendTransaction({}), {
+      message: "Choose a browser wallet: sign out, sign in again and pick the wallet to use."
+    }));
+    assert.deepEqual(a.provider.calls, []);
+    assert.deepEqual(b.provider.calls, []);
+  });
+}
+
+test("leaving during signature ignores a valid late reply", async t => {
+  const a = extension("first");
+  const { click, logs, unmount } = await mount(t, [a], a.provider);
+  await click("Browser wallet");
+  const pending = Promise.withResolvers();
+  const request = a.provider.request.bind(a.provider);
+  a.provider.request = args => pending.promise.then(() => request(args));
+  await click("Sign this message");
+  await unmount();
+  await act(async () => pending.resolve());
+  assert.equal(a.provider.text, logs.messages[0]);
+  assert.deepEqual(logs.verified, []);
+  assert.deepEqual(logs.saved, []);
+  assert.deepEqual(logs.signedIn, []);
+});
+
+test("slow phone restore cannot displace an explicitly connected browser wallet", async t => {
+  const a = extension("first");
+  const device = phone();
+  device.paired.resolve();
+  await device.provider.connect();
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  device.provider.request = async () => {
+    started.resolve();
+    await release.promise;
+    return device.provider.accounts;
+  };
+  const { controller, click } = await mount(t, [a], a.provider,
+    { version: 1, kind: "walletconnect" }, phoneOptions(device));
+  let restore;
+  await act(async () => {
+    restore = controller.restore();
+    await started.promise;
+  });
+  await click("Browser wallet");
+  await act(async () => {
+    release.resolve();
+    assert.equal(await restore, null);
+  });
+  assert.equal((await controller.getActive()).provider, a.provider);
+  await controller.sendTransaction({});
+  assert.equal(a.provider.calls.at(-1), "eth_sendTransaction");
+});
+
+test("Cancel stops a pending phone signature even if it later succeeds", async t => {
+  const device = phone();
+  const { click, logs, button } = await mount(t, [], null, null, phoneOptions(device));
+  await click("Mobile wallet");
+  await act(async () => device.paired.resolve());
+  await click("Sign this message");
+  await click("Cancel");
+  button("Mobile wallet");
+  await act(async () => device.signed.resolve());
+  assert.equal(device.provider.text, logs.messages[0]);
   assert.deepEqual(logs.verified, []);
   assert.deepEqual(logs.saved, []);
   assert.deepEqual(logs.signedIn, []);

@@ -55,10 +55,11 @@ export function WalletSignInFlow({
     pending.current?.abort();
     const request = new AbortController();
     pending.current = request;
-    const timer = window.setTimeout(() => {
+    // Phone pairing owns its expiry. Phone signatures wait for approval or Cancel.
+    const timer = choice.current.kind === "injected" ? window.setTimeout(() => {
       cancel();
       setRetry(choice.current);
-    }, 90_000);
+    }, 90_000) : undefined;
     request.signal.addEventListener("abort", () => {
       window.clearTimeout(timer);
       void cancelWalletPairing();
