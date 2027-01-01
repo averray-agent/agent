@@ -163,6 +163,15 @@ test("only missing budget estimates get a fallback and prose never schedules a r
   }
 });
 
+const unclassifiedErrors = [
+  { status: 502, body: "<html>Bad Gateway</html>" },
+  { status: 409, body: { message: "x" } }
+];
+
+test("errors without a known budget reason have no retry state", () => {
+  for (const error of unclassifiedErrors) assert.equal(work.claimRetry({ error }), null);
+});
+
 test("409 holds Claim through refresh, stale cooldown, later release and identity changes", async (t) => {
   const dom = new JSDOM("<main></main>");
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
@@ -173,6 +182,7 @@ test("409 holds Claim through refresh, stale cooldown, later release and identit
     for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
   });
   let now = Date.parse(due) - 15000, tick, success, claims = 0, identity = 1;
+  let failure = { status: 409, body: { error: reason, details: pool } };
   const reads = [0, 0, 0];
   const query = (i) => ({ data: { eligible: true }, mutate: () => { reads[i]++; } });
   const preflight = query(0);
@@ -185,7 +195,7 @@ test("409 holds Claim through refresh, stale cooldown, later release and identit
       useJobEligibility: () => query(1), useJobNetReward: () => query(2), useBoundedApi: () => ({ data: {} })
     },
     "@/lib/api/client": { extractApiErrorMessage: () => "Refused" },
-    "@/lib/api/claim-job": { runClaimJob: async () => { claims++; throw { status: 409, body: { error: reason, details: pool } }; } },
+    "@/lib/api/claim-job": { runClaimJob: async () => { claims++; throw failure; } },
     "@/lib/ui/app-performance.js": { markAppMilestone() {} }, "./ClaimHonestyPanel": panel
   }, { Date: { now: () => now }, window: { setInterval(fn, ms) { assert.equal(ms, 15000); tick = fn; }, clearInterval() {} } });
   const render = (id = job.id) => act(() => root.render(React.createElement(Detail, { jobId: id })));
@@ -226,4 +236,13 @@ test("409 holds Claim through refresh, stale cooldown, later release and identit
   await render("different");
   await render();
   assert.doesNotMatch(document.body.textContent, /Refused/);
+  for (const error of unclassifiedErrors) {
+    failure = error;
+    const before = claims;
+    await act(async () => button().click());
+    assert.equal(claims, before + 1);
+    assert.match(document.body.textContent, /Refused/);
+    assert.doesNotMatch(document.body.textContent, /No retry time available/);
+    assert.equal(button().disabled, false);
+  }
 });

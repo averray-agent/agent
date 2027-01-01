@@ -122,7 +122,7 @@ export function claimRetry({ preflight, error }) {
   let missing = false;
   let latest = null;
   for (const budget of budgets) {
-    if (!budget || budget.eligible === true || (budget.reason && !budgetReasons.has(budget.reason))) continue;
+    if (!budget || budget.eligible === true || !budgetReasons.has(budget.reason)) continue;
     const value = budget.retryAfter;
     if (value == null) {
       missing = true;
