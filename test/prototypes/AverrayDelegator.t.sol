@@ -4,7 +4,7 @@ pragma solidity ^0.8.24;
 import "forge-std/Test.sol";
 
 import {MockERC20} from "../../contracts/mocks/MockERC20.sol";
-import {AverrayDelegator} from "../../contracts/prototypes/AverrayDelegator.sol";
+import {AverrayDelegator} from "./AverrayDelegator.sol";
 
 interface VmDelegator {
     function addr(uint256 privateKey) external returns (address);

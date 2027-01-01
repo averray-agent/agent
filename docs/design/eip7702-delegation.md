@@ -3,7 +3,7 @@
 **Status:** design only. Nothing in this document is approved to ship.  
 **Date:** 2027-01-01  
 **Scope:** Averray workers on Polkadot Hub (chain `420420419`) withdrawing USDC from `AgentAccountCore` without holding DOT.  
-**Prototype:** [`contracts/prototypes/AverrayDelegator.sol`](../../contracts/prototypes/AverrayDelegator.sol) and [`test/prototypes/AverrayDelegator.t.sol`](../../test/prototypes/AverrayDelegator.t.sol). Both are marked **NOT FOR DEPLOY**.
+**Prototype:** [`test/prototypes/AverrayDelegator.sol`](../../test/prototypes/AverrayDelegator.sol) and [`test/prototypes/AverrayDelegator.t.sol`](../../test/prototypes/AverrayDelegator.t.sol). Both are marked **NOT FOR DEPLOY** and live outside `contracts/` so the production Foundry build does not compile them.
 
 > **External security review is required before anything ships.**  
 > A 7702 delegation gives the designated contract unrestricted power over the worker EOA: native DOT, ERC-20 balances, `AgentAccountCore` positions, and any later asset the account receives. Spending limits inside Averray's delegator do not protect a worker who is phished into delegating to a different contract. This design, the prototype, and any later implementation must be reviewed by an independent auditor, and the reviewed bytecode hash must be the address workers are asked to authorize. Do not deploy, relay, or ask a worker to sign a 7702 authorization on the basis of this document.
@@ -419,6 +419,6 @@ Rollback: stop relaying, keep serving unsigned `withdraw` templates, and tell de
 
 The prototype is a Foundry-only sketch of §4. Tests etch the implementation runtime onto a worker EOA to approximate 7702 execution context. That approximation does **not** exercise type-4 encoding, revive deposits, authorization nonces, or wallet signing.
 
-The prototype is not wired into deploy scripts, manifests, the backend, or discovery. `forge test` runs its unit tests with the rest of the contract suite so the sketch stays honest. Passing tests are not an audit and not a deploy approval.
+The prototype lives under `test/prototypes/`, outside the Foundry `src` tree. Foundry's `--skip test` alias only skips `*.t.sol`, so `foundry.toml` also lists `test/prototypes/AverrayDelegator.sol` in `skip`. That keeps `forge build --skip test` and `check-contract-source-drift.mjs` on production contracts only. `forge test` still compiles the prototype through the test import. The prototype is not wired into deploy scripts, manifests, the backend, or discovery. Passing tests are not an audit and not a deploy approval.
 
 **Again: external security review is required before anything ships.**

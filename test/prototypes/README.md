@@ -1,6 +1,6 @@
 # Prototypes — NOT FOR DEPLOY
 
-This directory holds design sketches only.
+This directory holds design sketches only. They live under `test/`, and `foundry.toml` skips the prototype source during production builds.
 
 - Do not deploy these contracts.
 - Do not add them to `deployments/*.json`, ceremony scripts, or production manifests.
