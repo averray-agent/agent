@@ -197,6 +197,7 @@ async function runHostedStackFixture({
       <a href="/transparency/">transparency</a>
     </body></html>`],
     ["/app", "averray-operator"],
+    ["/app/verify", "Verify a signed receipt"],
     ["/app/receipts/__next._tree.txt", "receipts route tree"],
     ["/.well-known/agent-tools.json", {
       discoveryUrl: "https://averray.com/.well-known/agent-tools.json",
@@ -286,7 +287,6 @@ async function runHostedStackFixture({
     ["/site/get-started", "https://averray.com/agents/"],
     ["/app/post", "https://app.averray.com/poster/"],
     ["/app/poster/jobs", "https://app.averray.com/poster/"],
-    ["/app/verify", "https://app.averray.com/runs/"],
     ["/app/withdraw", "https://app.averray.com/work-withdraw/"],
     ["/app/withdraw/", "https://app.averray.com/work-withdraw/"],
     ["/app/earnings", "https://app.averray.com/work-withdraw/"],

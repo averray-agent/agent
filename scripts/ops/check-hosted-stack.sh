@@ -543,7 +543,11 @@ assert_redirect "$PUBLIC_WORK_SUBPATH_REDIRECT_URL" "https://app.averray.com/wor
 assert_redirect "$PUBLIC_GET_STARTED_REDIRECT_URL" "https://averray.com/agents/" "Public get-started path"
 assert_redirect "$APP_POST_REDIRECT_URL" "https://app.averray.com/poster/" "App posting alias"
 assert_redirect "$APP_POSTER_JOBS_REDIRECT_URL" "https://app.averray.com/poster/" "App poster-jobs alias"
-assert_redirect "$APP_VERIFY_REDIRECT_URL" "https://app.averray.com/runs/" "App verification alias"
+verify_html="$(fetch "$APP_VERIFY_REDIRECT_URL")"
+grep -Fq "Verify a signed receipt" <<<"$verify_html" || {
+  echo "App receipt verifier did not serve the public verify page" >&2
+  exit 1
+}
 assert_redirect "$APP_WITHDRAW_REDIRECT_URL" "https://app.averray.com/work-withdraw/" "App withdrawal alias"
 assert_redirect "$APP_WITHDRAW_SLASH_REDIRECT_URL" "https://app.averray.com/work-withdraw/" "App withdrawal slash alias"
 assert_redirect "$APP_EARNINGS_REDIRECT_URL" "https://app.averray.com/work-withdraw/" "App earnings alias"
