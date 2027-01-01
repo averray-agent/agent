@@ -47,9 +47,6 @@ test("signed receipt verification succeeds and reports the fallback chain source
     fetchImpl: async () => ({ ok: true, async json() { return { keys: [signed.jwk] }; } }),
     readSettlement: (options) => readSettlementTransaction({
       ...options,
-      lightClient: async () => {
-        throw new Error("PAPI/smoldot synced Asset Hub, but the light client cannot serve eth_getTransactionReceipt.");
-      },
       ethRpc: async () => ({ transactionReceipt, chainId: 420420419, rpcUrl: "https://eth-rpc.polkadot.io/" }),
     }),
   });
@@ -58,8 +55,7 @@ test("signed receipt verification succeeds and reports the fallback chain source
   assert.equal(result.contentAddress.state, "verified");
   assert.equal(result.payout.state, "matched");
   assert.equal(result.payout.source, "eth-rpc");
-  assert.match(result.payout.sourceLabel, /eth-rpc\.polkadot\.io/u);
-  assert.match(result.payout.fallbackReason, /cannot serve eth_getTransactionReceipt/u);
+  assert.match(result.payout.sourceLabel, /Public JSON-RPC https:\/\/eth-rpc\.polkadot\.io\//u);
   assert.equal(result.overall, "verified");
 });
 
@@ -120,36 +116,17 @@ test("Verified event commitment mismatch is detected", async () => {
   assert.match(match.error, /commitment mismatch/u);
 });
 
-test("light client success skips the fallback RPC and labels the smoldot source", async () => {
-  const transactionReceipt = JSON.parse(await readFile(liveTxUrl, "utf8"));
-  let fallbackCalls = 0;
-  const result = await readSettlementTransaction({
-    txHash: transactionReceipt.transactionHash,
-    lightClient: async () => ({ transactionReceipt, finalizedBlock: 25160928 }),
-    ethRpc: async () => {
-      fallbackCalls += 1;
-      throw new Error("fallback should not run");
-    },
-  });
-  assert.equal(result.source, "papi-smoldot");
-  assert.equal(result.sourceLabel, "PAPI + smoldot light client");
-  assert.equal(fallbackCalls, 0);
-});
-
-test("light client failure falls back to the public Hub RPC", async () => {
+test("settlement reads use the public Hub RPC and label that source", async () => {
   const transactionReceipt = JSON.parse(await readFile(liveTxUrl, "utf8"));
   const result = await readSettlementTransaction({
     txHash: transactionReceipt.transactionHash,
-    lightClient: async () => {
-      throw new Error("PAPI/smoldot light client could not sync a finalized Polkadot Hub block.");
-    },
     ethRpc: async ({ txHash }) => {
       assert.equal(txHash, transactionReceipt.transactionHash);
       return { transactionReceipt, chainId: 420420419, rpcUrl: "https://eth-rpc.polkadot.io/" };
     },
   });
   assert.equal(result.source, "eth-rpc");
-  assert.match(result.fallbackReason, /could not sync/u);
+  assert.equal(result.sourceLabel, "Public JSON-RPC https://eth-rpc.polkadot.io/");
   assert.equal(result.transactionReceipt.transactionHash, transactionReceipt.transactionHash);
 });
 
@@ -173,8 +150,7 @@ test("receipt id lookup fetches the public envelope before verification", async 
     },
     readSettlement: async () => ({
       source: "eth-rpc",
-      sourceLabel: "Fallback JSON-RPC https://eth-rpc.polkadot.io/",
-      fallbackReason: "test",
+      sourceLabel: "Public JSON-RPC https://eth-rpc.polkadot.io/",
       transactionReceipt,
     }),
   });

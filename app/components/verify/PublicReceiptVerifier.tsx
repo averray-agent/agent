@@ -56,9 +56,9 @@ export function PublicReceiptVerifier() {
           <p className="mt-3 max-w-[62ch] text-sm leading-6 text-[var(--muted)]">
             Paste a signed Averray receipt, a receipt envelope, or a receipt id.
             This page checks the ES256 signature locally, then matches the
-            settlement against EscrowCore on Polkadot Hub. Chain reads start
-            with a PAPI smoldot light client and fall back to the public Hub
-            Ethereum JSON-RPC when the light client cannot answer.
+            settlement against EscrowCore on Polkadot Hub. Verification reads
+            the settlement transaction from the public RPC
+            https://eth-rpc.polkadot.io/.
           </p>
 
           <form className="mt-6 grid gap-3" onSubmit={onVerify}>
@@ -129,8 +129,7 @@ function VerificationReport({ result }: { result: VerifyResult }) {
         rows={[
           ["State", result.payout.state],
           ["Transaction", "txHash" in result.payout ? String(result.payout.txHash ?? "—") : "—"],
-          ["Chain source", "sourceLabel" in result.payout ? String(result.payout.sourceLabel ?? "—") : "—"],
-          ["Fallback reason", "fallbackReason" in result.payout ? String(result.payout.fallbackReason ?? "—") : "—"],
+          ["Chain source", "sourceLabel" in result.payout ? String(result.payout.sourceLabel ?? "—") : "Public JSON-RPC https://eth-rpc.polkadot.io/"],
           ["USDC", "usdcNote" in result.payout ? String(result.payout.usdcNote ?? "—") : "—"],
           ["Detail", "error" in result.payout ? String(result.payout.error) : ("detail" in result.payout ? String(result.payout.detail) : "EscrowCore settlement matched the signed receipt.")],
         ]}

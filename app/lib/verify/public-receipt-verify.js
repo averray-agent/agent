@@ -107,7 +107,6 @@ async function verifyPayout({ document, fetchImpl, cryptoImpl, readSettlement })
       ...match,
       source: chain.source,
       sourceLabel: chain.sourceLabel,
-      fallbackReason: chain.fallbackReason,
       txHash,
     };
   } catch (error) {

@@ -49,7 +49,7 @@ test("sitemap enumerates every static public page and omits the error page", asy
 test("app sitemap pins all public doors and excludes the share template", async () => {
   const source = (await read("app/app/sitemap.ts")).replace(/^import type.*\n/m, "").replace(": MetadataRoute.Sitemap", "");
   const { default: sitemap } = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
-  assert.deepEqual(sitemap().map((entry) => entry.url), ["/", "/work/", "/work-withdraw/", "/pool/", "/verify/", "/sign-in/"].map((path) => "https://app.averray.com" + path));
+  assert.deepEqual(sitemap().map((entry) => entry.url), ["/", "/work/", "/work-withdraw/", "/pool/", "/receipts/verify/", "/sign-in/"].map((path) => "https://app.averray.com" + path));
 });
 
 test("static live placeholders and glued copy are replaced without baking numbers", async () => {

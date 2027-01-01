@@ -173,9 +173,9 @@ test("Caddy returns explicit 301 redirects for guessed public paths", async () =
     ["@posterDoorPath", "https://app.averray.com/poster/"],
     ["@getStartedPath", "https://averray.com/agents/"],
     ["@posterAliasPath", "/poster/"],
-    ["@posterJobsAliasPath", "/poster/"]
+    ["@posterJobsAliasPath", "/poster/"],
+    ["@verifyAliasPath", "/runs/"]
   ];
-  assert.doesNotMatch(caddy, /@verifyAliasPath/u, "app /verify must serve the public receipt verifier");
   for (const [matcher, target] of redirects) {
     assert.ok(caddy.includes(`redir ${matcher} ${target} 301`), `${matcher} must be a 301 to ${target}`);
   }

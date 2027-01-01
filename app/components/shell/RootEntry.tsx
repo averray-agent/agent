@@ -41,7 +41,7 @@ export function RootEntry() {
           <Link href="https://averray.com">averray.com</Link>
           <Link href="https://averray.com/trust/">Trust</Link>
           <Link href="/pool">Pool</Link>
-          <Link href="/verify">Verify receipt</Link>
+          <Link href="/receipts/verify">Verify receipt</Link>
           <Link href="https://averray.com/agents/">Agents guide</Link>
         </footer>
       </div>
