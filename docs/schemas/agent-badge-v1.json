@@ -41,11 +41,14 @@
     },
     "signature": {
       "type": "object",
-      "description": "Optional detached ES256 JWS over the RFC 8785 canonical document with this root-level property removed.",
-      "required": ["alg", "kid", "sig", "signedAt"],
+      "description": "Optional detached ES256 JWS over the RFC 8785 canonical document with this root-level property removed. New signed receipts MUST include alg=ES256. Legacy signed receipts may omit alg; verifiers treat a missing alg as ES256 and reject any other algorithm identifier.",
+      "required": ["kid", "sig", "signedAt"],
       "additionalProperties": false,
       "properties": {
-        "alg": { "const": "ES256" },
+        "alg": {
+          "const": "ES256",
+          "description": "Explicit signature algorithm identifier. Required on newly signed receipts. Omit only on legacy receipts; missing means the current default ES256."
+        },
         "kid": { "const": "badge-1" },
         "sig": {
           "type": "string",

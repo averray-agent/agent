@@ -10,6 +10,7 @@ import { jwsRawFromDer, jwsRawToDer } from "../auth/jws-ecdsa.js";
 import { parseP256Spki } from "../auth/p256-spki.js";
 
 export const BADGE_RECEIPT_JWS_ALG = "ES256";
+export const BADGE_RECEIPT_DEFAULT_ALG = BADGE_RECEIPT_JWS_ALG;
 export const BADGE_RECEIPT_JWS_TYP = "averray-badge-receipt+jws";
 export const BADGE_RECEIPT_JWKS_PATH = "/.well-known/badge-receipt-jwks.json";
 
@@ -256,36 +257,88 @@ export class KmsBadgeReceiptSigner {
   }
 }
 
-export function verifyBadgeReceiptSignature(document, jwk) {
+/**
+ * Resolve the receipt signature algorithm identifier.
+ *
+ * New signed receipts MUST set `alg` to the current scheme (`ES256`).
+ * Legacy signed receipts may omit `alg`; verifiers treat that absence as
+ * the current default. Any other present value is rejected so a future
+ * PQ or hybrid algorithm cannot be silently interpreted as ES256.
+ */
+export function resolveBadgeReceiptSignatureAlg(value) {
+  if (value === undefined || value === null) {
+    return { ok: true, alg: BADGE_RECEIPT_DEFAULT_ALG, defaulted: true };
+  }
+  if (typeof value !== "string" || value.trim() === "") {
+    return { ok: false, error: "Receipt signature algorithm identifier is malformed." };
+  }
+  const alg = value.trim();
+  if (alg !== BADGE_RECEIPT_JWS_ALG) {
+    return {
+      ok: false,
+      error: `Unsupported receipt signature algorithm ${JSON.stringify(alg)}. Averray currently verifies ${BADGE_RECEIPT_JWS_ALG}; unknown algorithms are rejected.`,
+    };
+  }
+  return { ok: true, alg, defaulted: false };
+}
+
+export function inspectBadgeReceiptSignature(document, jwk) {
   const signature = document?.signature;
-  if (!signature || typeof signature.sig !== "string") return false;
+  if (!signature || typeof signature !== "object" || Array.isArray(signature)) {
+    return { ok: false, error: "Receipt signature has an invalid shape." };
+  }
+  if (typeof signature.sig !== "string") {
+    return { ok: false, error: "Receipt signature is missing the detached JWS." };
+  }
+
+  const signatureAlg = resolveBadgeReceiptSignatureAlg(signature.alg);
+  if (!signatureAlg.ok) return signatureAlg;
+
   const segments = signature.sig.split(".");
-  if (segments.length !== 3 || segments[1] !== "") return false;
+  if (segments.length !== 3 || segments[1] !== "") {
+    return { ok: false, error: "Receipt signature is not a detached compact JWS." };
+  }
   let protectedHeader;
   try {
     protectedHeader = JSON.parse(Buffer.from(segments[0], "base64url").toString("utf8"));
   } catch {
-    return false;
+    return { ok: false, error: "Receipt signature contains invalid protected-header JSON." };
+  }
+  if (!protectedHeader || typeof protectedHeader !== "object" || Array.isArray(protectedHeader)) {
+    return { ok: false, error: "Receipt signature protected header is malformed." };
+  }
+
+  const headerAlg = resolveBadgeReceiptSignatureAlg(protectedHeader.alg);
+  if (!headerAlg.ok) return headerAlg;
+  if (headerAlg.alg !== signatureAlg.alg) {
+    return { ok: false, error: "Protected header algorithm does not match signature.alg." };
   }
   if (
-    protectedHeader.alg !== BADGE_RECEIPT_JWS_ALG
-    || protectedHeader.typ !== BADGE_RECEIPT_JWS_TYP
+    protectedHeader.typ !== BADGE_RECEIPT_JWS_TYP
     || protectedHeader.kid !== signature.kid
     || protectedHeader.signedAt !== signature.signedAt
-    || signature.alg !== BADGE_RECEIPT_JWS_ALG
     || jwk?.kid !== signature.kid
     || jwk?.alg !== BADGE_RECEIPT_JWS_ALG
-  ) return false;
+  ) {
+    return { ok: false, error: "Receipt signature metadata is malformed or uses an unsupported key." };
+  }
   try {
     const payloadB64 = canonicalBadgeReceiptBytes(document).toString("base64url");
     const verifier = createVerify("SHA256");
     verifier.update(`${segments[0]}.${payloadB64}`, "utf8");
     verifier.end();
     const raw = Buffer.from(segments[2], "base64url");
-    return verifier.verify(createPublicKey({ key: jwk, format: "jwk" }), jwsRawToDer(new Uint8Array(raw)));
+    const valid = verifier.verify(createPublicKey({ key: jwk, format: "jwk" }), jwsRawToDer(new Uint8Array(raw)));
+    return valid
+      ? { ok: true, alg: signatureAlg.alg, defaulted: signatureAlg.defaulted }
+      : { ok: false, error: "Signature does not match the canonical receipt document." };
   } catch {
-    return false;
+    return { ok: false, error: "Receipt signature verification failed." };
   }
+}
+
+export function verifyBadgeReceiptSignature(document, jwk) {
+  return inspectBadgeReceiptSignature(document, jwk).ok === true;
 }
 
 function safeEqual(left, right) {
