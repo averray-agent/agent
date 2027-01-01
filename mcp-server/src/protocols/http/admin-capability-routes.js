@@ -1,5 +1,6 @@
 import { signTokenFromConfig } from "../../auth/jwt.js";
 import { listAllKnownCapabilities } from "../../auth/capabilities.js";
+import { withOwnerServiceTokenWalletLock } from "../../core/owner-service-token-lock.js";
 import {
   hashServiceTokenSecret,
   isOwnerIssuedGrant,
@@ -129,6 +130,8 @@ export function createAdminCapabilityRoutes({
   enforceLimit,
   eventBus,
   getIdempotentMutationReplay,
+  logger,
+  ownerServiceTokenLockTtlSeconds,
   parseIdempotencyKey,
   parseLimit,
   rateLimitConfig,
@@ -138,26 +141,49 @@ export function createAdminCapabilityRoutes({
   stateStore,
   storeIdempotentMutationReceipt,
 }) {
+  async function withOwnerIssuedGrantLock(grant, operation) {
+    if (!isOwnerIssuedGrant(grant)) {
+      return operation();
+    }
+    return withOwnerServiceTokenWalletLock({
+      stateStore,
+      sessionSubject: grant.subject,
+      operation,
+      logger,
+      ttlSeconds: ownerServiceTokenLockTtlSeconds
+    });
+  }
+
   async function authenticateAndLimit(request, url) {
     const auth = await authMiddleware(request, url, { requireRole: "admin" });
     await enforceLimit("admin_jobs", auth.wallet, rateLimitConfig.adminJobs);
     return auth;
   }
 
-  async function revokeCapabilityGrantRecord({ grantId, auth, note }) {
+  async function revokeCapabilityGrantRecord({ grantId, auth, note, alreadyLocked = false }) {
     const current = await stateStore.getCapabilityGrant?.(grantId);
     if (!current) {
       throw new ValidationError("Unknown grant id.", { grantId });
     }
-    const { record, alreadyRevoked } = applyRevocation(current, {
-      revokedBy: auth.wallet,
-      revokeNote: note
-    });
-    if (!alreadyRevoked) {
-      await stateStore.upsertCapabilityGrant?.(record);
-      authMiddleware.invalidateCapabilityGrantCache?.(record.subject);
+    const revoke = async () => {
+      const latest = await stateStore.getCapabilityGrant?.(grantId);
+      if (!latest) {
+        throw new ValidationError("Unknown grant id.", { grantId });
+      }
+      const { record, alreadyRevoked } = applyRevocation(latest, {
+        revokedBy: auth.wallet,
+        revokeNote: note
+      });
+      if (!alreadyRevoked) {
+        await stateStore.upsertCapabilityGrant?.(record);
+        authMiddleware.invalidateCapabilityGrantCache?.(record.subject);
+      }
+      return { current: latest, record, alreadyRevoked };
+    };
+    if (alreadyLocked) {
+      return revoke();
     }
-    return { current, record, alreadyRevoked };
+    return withOwnerIssuedGrantLock(current, revoke);
   }
 
   return async function handleAdminCapabilityRoute({ request, response, url, pathname }) {
@@ -335,48 +361,56 @@ export function createAdminCapabilityRoutes({
       if (!current) {
         throw new ValidationError("Unknown grant id.", { grantId });
       }
-      if (current.status !== GRANT_STATUS.active) {
-        throw new ConflictError("Cannot rotate a revoked service token grant.", "service_token_grant_revoked", {
-          grantId
+      const rotate = async () => {
+        const latest = await stateStore.getCapabilityGrant?.(grantId);
+        if (!latest) {
+          throw new ValidationError("Unknown grant id.", { grantId });
+        }
+        if (latest.status !== GRANT_STATUS.active) {
+          throw new ConflictError("Cannot rotate a revoked service token grant.", "service_token_grant_revoked", {
+            grantId
+          });
+        }
+        const ownerIssued = isOwnerIssuedGrant(latest);
+        const nextCapabilities = ownerIssued
+          ? normalizeOwnerServiceTokenCapabilities(payload?.capabilities ?? latest.capabilities)
+          : (payload?.capabilities ?? latest.capabilities);
+        const nextGrant = {
+          ...buildCapabilityGrant({
+            subject: latest.subject,
+            capabilities: nextCapabilities,
+            scope: payload?.scope ?? latest.scope,
+            note: payload?.note ?? latest.note,
+            expiresAt: payload?.expiresAt ?? latest.expiresAt,
+            issuedAt: payload?.issuedAt,
+            nonce: payload?.nonce
+          }, {
+            knownCapabilities: listAllKnownCapabilities(),
+            issuerWallet: auth.wallet,
+            allowSs58Subjects: ownerIssued
+          }),
+          ...(ownerIssued ? { ownerIssued: true } : {}),
+          ...(ownerIssued && latest.label ? { label: latest.label } : {}),
+          ...(ownerIssued && (payload?.expiresAt ?? latest.expiresAt ?? latest.tokenExpiresAt)
+            ? { tokenExpiresAt: payload?.expiresAt ?? latest.tokenExpiresAt ?? latest.expiresAt }
+            : {})
+        };
+        assertIssuerCanGrantCapabilities(nextGrant, auth);
+        const { record: revoked } = await revokeCapabilityGrantRecord({
+          grantId,
+          auth,
+          note: payload?.revokeNote ?? "rotated service token",
+          alreadyLocked: ownerIssued
         });
-      }
-      const ownerIssued = isOwnerIssuedGrant(current);
-      const nextCapabilities = ownerIssued
-        ? normalizeOwnerServiceTokenCapabilities(payload?.capabilities ?? current.capabilities)
-        : (payload?.capabilities ?? current.capabilities);
-      const nextGrant = {
-        ...buildCapabilityGrant({
-          subject: current.subject,
-          capabilities: nextCapabilities,
-          scope: payload?.scope ?? current.scope,
-          note: payload?.note ?? current.note,
-          expiresAt: payload?.expiresAt ?? current.expiresAt,
-          issuedAt: payload?.issuedAt,
-          nonce: payload?.nonce
-        }, {
-          knownCapabilities: listAllKnownCapabilities(),
-          issuerWallet: auth.wallet,
-          allowSs58Subjects: ownerIssued
-        }),
-        ...(ownerIssued ? { ownerIssued: true } : {}),
-        ...(ownerIssued && current.label ? { label: current.label } : {}),
-        ...(ownerIssued && (payload?.expiresAt ?? current.expiresAt ?? current.tokenExpiresAt)
-          ? { tokenExpiresAt: payload?.expiresAt ?? current.tokenExpiresAt ?? current.expiresAt }
-          : {})
+        const { token, claims } = await signServiceToken({ grant: nextGrant, payload, authConfig, signTokenFromConfigImpl });
+        if (ownerIssued) {
+          nextGrant.tokenHash = hashServiceTokenSecret(token);
+        }
+        await stateStore.upsertCapabilityGrant?.(nextGrant);
+        authMiddleware.invalidateCapabilityGrantCache?.(nextGrant.subject);
+        return serviceTokenIssueResponse({ grant: nextGrant, token, claims, rotatedFrom: revoked });
       };
-      assertIssuerCanGrantCapabilities(nextGrant, auth);
-      const { record: revoked } = await revokeCapabilityGrantRecord({
-        grantId,
-        auth,
-        note: payload?.revokeNote ?? "rotated service token"
-      });
-      const { token, claims } = await signServiceToken({ grant: nextGrant, payload, authConfig, signTokenFromConfigImpl });
-      if (ownerIssued) {
-        nextGrant.tokenHash = hashServiceTokenSecret(token);
-      }
-      await stateStore.upsertCapabilityGrant?.(nextGrant);
-      authMiddleware.invalidateCapabilityGrantCache?.(nextGrant.subject);
-      const body = serviceTokenIssueResponse({ grant: nextGrant, token, claims, rotatedFrom: revoked });
+      const body = await withOwnerIssuedGrantLock(current, rotate);
       await storeIdempotentMutationReceipt({
         bucket: "service_token_rotate",
         key: mutationKey,
@@ -385,17 +419,17 @@ export function createAdminCapabilityRoutes({
         statusCode: 201
       });
       eventBus?.publish({
-        id: `service-token-rotate-${nextGrant.id}-${Date.now()}`,
+        id: `service-token-rotate-${body.grant.id}-${Date.now()}`,
         topic: "service-token.rotate",
         wallet: auth.wallet,
-        wallets: [auth.wallet, nextGrant.subject],
+        wallets: [auth.wallet, body.grant.subject],
         timestamp: new Date().toISOString(),
         data: {
           previousGrantId: grantId,
-          grantId: nextGrant.id,
-          subject: nextGrant.subject,
-          capabilities: nextGrant.capabilities,
-          scope: nextGrant.scope ?? null,
+          grantId: body.grant.id,
+          subject: body.grant.subject,
+          capabilities: body.grant.capabilities,
+          scope: body.grant.scope ?? null,
           tokenExpiresAt: body.expiresAt
         }
       });
@@ -490,14 +524,21 @@ export function createAdminCapabilityRoutes({
       if (!current) {
         throw new ValidationError("Unknown grant id.", { grantId });
       }
-      const { record, alreadyRevoked } = applyRevocation(current, {
-        revokedBy: auth.wallet,
-        revokeNote: payload?.note
+      const { record, alreadyRevoked } = await withOwnerIssuedGrantLock(current, async () => {
+        const latest = await stateStore.getCapabilityGrant?.(grantId);
+        if (!latest) {
+          throw new ValidationError("Unknown grant id.", { grantId });
+        }
+        const revoked = applyRevocation(latest, {
+          revokedBy: auth.wallet,
+          revokeNote: payload?.note
+        });
+        if (!revoked.alreadyRevoked) {
+          await stateStore.upsertCapabilityGrant?.(revoked.record);
+          authMiddleware.invalidateCapabilityGrantCache?.(revoked.record.subject);
+        }
+        return revoked;
       });
-      if (!alreadyRevoked) {
-        await stateStore.upsertCapabilityGrant?.(record);
-        authMiddleware.invalidateCapabilityGrantCache?.(record.subject);
-      }
       const projection = projectGrant(record);
       await storeIdempotentMutationReceipt({
         bucket: "capability_revoke",

@@ -39,6 +39,14 @@ test("createStateStore returns MemoryStateStore in dev without REDIS_URL", () =>
   assert.ok(store instanceof MemoryStateStore);
 });
 
+test("extendClaimLock renews only the current unexpired owner", async () => {
+  const store = new MemoryStateStore();
+  assert.equal(await store.acquireClaimLock("owner-lock", "owner-a", 1), true);
+  assert.equal(await store.extendClaimLock("owner-lock", "owner-b", 5), false);
+  assert.equal(await store.extendClaimLock("owner-lock", "owner-a", 5), true);
+  assert.equal(await store.acquireClaimLock("owner-lock", "owner-b", 1), false);
+});
+
 test("touchCapabilityGrantLastUsedIfActive does not revive a revoked grant", async () => {
   const store = new MemoryStateStore();
   await store.upsertCapabilityGrant({

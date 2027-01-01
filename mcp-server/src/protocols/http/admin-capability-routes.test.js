@@ -327,6 +327,230 @@ test("POST /admin/service-tokens/:id/rotate rejects a revoked grant", async () =
   assert.ok(!calls.some(([name]) => name === "upsertCapabilityGrant"));
 });
 
+test("admin rotate of an owner-issued grant serializes with owner issue", async () => {
+  const { MemoryStateStore } = await import("../../core/state-store.js");
+  const { createOwnerServiceTokenRoutes } = await import("./owner-service-token-routes.js");
+  const store = new MemoryStateStore();
+  const ownerGrant = {
+    id: "grant-owner-live",
+    subject: SUBJECT,
+    capabilities: ["jobs:list"],
+    issuedBy: SUBJECT,
+    issuedAt: "2026-05-22T12:00:00.000Z",
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    tokenExpiresAt: "2099-01-01T00:00:00.000Z",
+    status: "active",
+    ownerIssued: true,
+    tokenHash: "c".repeat(64)
+  };
+  await store.upsertCapabilityGrant(ownerGrant);
+
+  let releaseAdminSign;
+  const adminSignGate = new Promise((resolve) => {
+    releaseAdminSign = resolve;
+  });
+  let adminSignStarted;
+  const adminSigning = new Promise((resolve) => {
+    adminSignStarted = resolve;
+  });
+
+  const adminCalls = [];
+  const adminResponse = {};
+  const adminRoute = createAdminCapabilityRoutes({
+    authConfig: {
+      jwtBackend: "hmac",
+      signingSecret: "test-secret",
+      tokenTtlSeconds: 3600
+    },
+    authMiddleware: makeAuthMiddleware(adminCalls, {
+      ...AUTH,
+      capabilities: ["jobs:list", "jobs:claim", "jobs:submit", "jobs:preflight"]
+    }),
+    buildMutationRequestHash: () => "hash-admin-rotate",
+    enforceLimit: async () => {},
+    eventBus: { publish() {} },
+    getIdempotentMutationReplay: async () => null,
+    parseIdempotencyKey: () => undefined,
+    parseLimit: () => 50,
+    rateLimitConfig: { adminJobs: { windowMs: 10_000, max: 5 } },
+    readJsonBody: async () => ({
+      issuedAt: "2026-05-22T12:05:00.000Z",
+      nonce: "admin-rotate-race",
+      tokenTtlSeconds: 300
+    }),
+    respond: (res, statusCode, body) => {
+      res.statusCode = statusCode;
+      res.body = body;
+    },
+    signTokenFromConfigImpl: async (claims, options) => {
+      adminSignStarted();
+      await adminSignGate;
+      return {
+        token: "admin-rotated-secret",
+        claims: { ...claims, exp: 1_800_000_000 }
+      };
+    },
+    stateStore: store,
+    storeIdempotentMutationReceipt: async () => {}
+  });
+
+  const ownerRoute = createOwnerServiceTokenRoutes({
+    authConfig: {
+      jwtBackend: "hmac",
+      signingSecret: "test-secret",
+      tokenTtlSeconds: 3600
+    },
+    authMiddleware: Object.assign(async () => ({
+      wallet: SUBJECT,
+      claims: { sub: SUBJECT, roles: [] },
+      capabilities: ["account:read"]
+    }), {
+      invalidateCapabilityGrantCache() {}
+    }),
+    enforceLimit: async () => {},
+    ownerServiceTokenConfig: {
+      maxActive: 1,
+      defaultTtlSeconds: 7 * 24 * 60 * 60,
+      maxTtlSeconds: 30 * 24 * 60 * 60
+    },
+    rateLimitConfig: {
+      ownerServiceTokenIssue: { limit: 10, windowSeconds: 3600 },
+      ownerServiceTokenRotate: { limit: 10, windowSeconds: 3600 }
+    },
+    readJsonBody: async () => ({}),
+    respond: (res, statusCode, body, headers = {}) => {
+      res.statusCode = statusCode;
+      res.body = body;
+      res.headers = headers;
+    },
+    stateStore: store
+  });
+
+  const adminRotate = callRoute(adminRoute, adminResponse, "POST", "/admin/service-tokens/grant-owner-live/rotate");
+  await adminSigning;
+  const ownerIssueResponse = {};
+  const ownerIssue = ownerRoute({
+    request: { method: "POST" },
+    response: ownerIssueResponse,
+    url: new URL("http://localhost/account/service-tokens"),
+    pathname: "/account/service-tokens"
+  });
+  releaseAdminSign();
+  const results = await Promise.allSettled([adminRotate, ownerIssue]);
+  assert.equal(results[0].status, "fulfilled");
+  const active = (await store.listCapabilityGrants({ subject: SUBJECT, status: "active" }))
+    .filter((grant) => grant.ownerIssued);
+  assert.equal(active.length, 1);
+});
+
+test("admin revoke of an owner-issued grant serializes with owner rotate", async () => {
+  const { MemoryStateStore } = await import("../../core/state-store.js");
+  const { createOwnerServiceTokenRoutes } = await import("./owner-service-token-routes.js");
+  const store = new MemoryStateStore();
+  await store.upsertCapabilityGrant({
+    id: "grant-owner-revoke-race",
+    subject: SUBJECT,
+    capabilities: ["jobs:list"],
+    issuedBy: SUBJECT,
+    issuedAt: "2026-05-22T12:00:00.000Z",
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    tokenExpiresAt: "2099-01-01T00:00:00.000Z",
+    status: "active",
+    ownerIssued: true,
+    tokenHash: "d".repeat(64)
+  });
+
+  let releaseOwnerSign;
+  const ownerSignGate = new Promise((resolve) => {
+    releaseOwnerSign = resolve;
+  });
+  let ownerSignStarted;
+  const ownerSigning = new Promise((resolve) => {
+    ownerSignStarted = resolve;
+  });
+
+  const ownerRoute = createOwnerServiceTokenRoutes({
+    authConfig: {
+      jwtBackend: "hmac",
+      signingSecret: "test-secret",
+      tokenTtlSeconds: 3600
+    },
+    authMiddleware: Object.assign(async () => ({
+      wallet: SUBJECT,
+      claims: { sub: SUBJECT, roles: [] },
+      capabilities: ["account:read"]
+    }), {
+      invalidateCapabilityGrantCache() {}
+    }),
+    enforceLimit: async () => {},
+    ownerServiceTokenConfig: {
+      maxActive: 3,
+      defaultTtlSeconds: 7 * 24 * 60 * 60,
+      maxTtlSeconds: 30 * 24 * 60 * 60
+    },
+    rateLimitConfig: {
+      ownerServiceTokenIssue: { limit: 10, windowSeconds: 3600 },
+      ownerServiceTokenRotate: { limit: 10, windowSeconds: 3600 }
+    },
+    readJsonBody: async () => ({}),
+    respond: (res, statusCode, body, headers = {}) => {
+      res.statusCode = statusCode;
+      res.body = body;
+      res.headers = headers;
+    },
+    signTokenFromConfigImpl: async (claims, options) => {
+      ownerSignStarted();
+      await ownerSignGate;
+      return {
+        token: `owner-rotate-${claims.capabilityGrantId}`,
+        claims: { ...claims, exp: Math.floor(Date.now() / 1000) + options.expiresInSeconds }
+      };
+    },
+    stateStore: store
+  });
+
+  const adminCalls = [];
+  const adminResponse = {};
+  const adminRoute = createAdminCapabilityRoutes({
+    authConfig: {
+      jwtBackend: "hmac",
+      signingSecret: "test-secret",
+      tokenTtlSeconds: 3600
+    },
+    authMiddleware: makeAuthMiddleware(adminCalls),
+    buildMutationRequestHash: () => "hash-admin-revoke",
+    enforceLimit: async () => {},
+    eventBus: { publish() {} },
+    getIdempotentMutationReplay: async () => null,
+    parseIdempotencyKey: () => undefined,
+    parseLimit: () => 50,
+    rateLimitConfig: { adminJobs: { windowMs: 10_000, max: 5 } },
+    readJsonBody: async () => ({}),
+    respond: (res, statusCode, body) => {
+      res.statusCode = statusCode;
+      res.body = body;
+    },
+    stateStore: store,
+    storeIdempotentMutationReceipt: async () => {}
+  });
+
+  const ownerRotateResponse = {};
+  const ownerRotate = ownerRoute({
+    request: { method: "POST" },
+    response: ownerRotateResponse,
+    url: new URL("http://localhost/account/service-tokens/grant-owner-revoke-race/rotate"),
+    pathname: "/account/service-tokens/grant-owner-revoke-race/rotate"
+  });
+  await ownerSigning;
+  const adminRevoke = callRoute(adminRoute, adminResponse, "POST", "/admin/service-tokens/grant-owner-revoke-race/revoke");
+  releaseOwnerSign();
+  await Promise.allSettled([ownerRotate, adminRevoke]);
+  assert.equal((await store.getCapabilityGrant("grant-owner-revoke-race")).status, "revoked");
+  const active = (await store.listCapabilityGrants({ subject: SUBJECT, status: "active" }))
+    .filter((grant) => grant.ownerIssued);
+  assert.equal(active.length <= 1, true);
+});
+
 test("POST /admin/service-tokens/:id/revoke is idempotent for already revoked grants", async () => {
   const revokedGrant = {
     ...ACTIVE_GRANT,

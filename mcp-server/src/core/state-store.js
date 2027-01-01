@@ -114,6 +114,13 @@ end
 return 0
 `;
 
+const EXTEND_CLAIM_LOCK_SCRIPT = `
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("expire", KEYS[1], ARGV[2])
+end
+return 0
+`;
+
 const CONSUME_NONCE_SCRIPT = `
 local value = redis.call("get", KEYS[1])
 if value then
@@ -841,6 +848,16 @@ export class MemoryStateStore {
     if (existing?.owner === owner) {
       this.claimLocks.delete(lockId);
     }
+  }
+
+  async extendClaimLock(lockId, owner, ttlSeconds = 30) {
+    const existing = this.claimLocks.get(lockId);
+    const now = Date.now();
+    if (!existing || existing.owner !== owner || existing.expiresAt <= now) {
+      return false;
+    }
+    existing.expiresAt = now + (ttlSeconds * 1000);
+    return true;
   }
 
   async getDailyBudgetUsage(scope, day) {
@@ -2201,6 +2218,15 @@ export class RedisStateStore {
       keys: [key],
       arguments: [owner]
     });
+  }
+
+  async extendClaimLock(lockId, owner, ttlSeconds = 30) {
+    await this.connect();
+    const reply = await this.client.eval(EXTEND_CLAIM_LOCK_SCRIPT, {
+      keys: [this.key("claim-lock", lockId)],
+      arguments: [owner, String(Math.max(1, Math.ceil(ttlSeconds)))]
+    });
+    return Number(reply) === 1;
   }
 
   async getDailyBudgetUsage(scope, day) {
